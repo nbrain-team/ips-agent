@@ -7,8 +7,12 @@
  *    current token_version is rejected (password change / force-logout).
  *  - must_change_password: a user flagged to reset their password can only
  *    reach /api/auth/* routes until they do.
+ *
+ * Also attaches req.user.data_sources: the admin-granted data-source keys,
+ * or null for every source (see agentic/services/dataAccess.js).
  */
 const jwt = require('jsonwebtoken');
+const { loadUserSources } = require('../agentic/services/dataAccess');
 
 module.exports = function requireAuthFactory(dbPool) {
   return async function requireAuth(req, res, next) {
@@ -31,6 +35,7 @@ module.exports = function requireAuthFactory(dbPool) {
       if (user.must_change_password && !req.originalUrl.startsWith('/api/auth')) {
         return res.status(403).json({ error: 'Password change required', code: 'must_change_password' });
       }
+      user.data_sources = await loadUserSources(dbPool, user);
       req.user = user;
       next();
     } catch (_err) {

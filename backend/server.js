@@ -168,7 +168,7 @@ async function start() {
   // 4. Routes
   app.use('/api/auth', require('./routes/auth')(dbPool));
   app.use('/api/auth', require('./routes/auth-microsoft')(dbPool));
-  app.use('/api/admin/users', require('./routes/admin-users')(dbPool));
+  app.use('/api/admin/users', require('./routes/admin-users')(dbPool, billingDbPool));
   app.use('/api/agent-chat', require('./agentic/routes/index')(dbPool, () => orchestrator));
   app.use('/api/data-inventory', require('./routes/data-inventory')(dbPool, billingDbPool));
   app.use('/api/exports', require('./routes/exports')(dbPool));

@@ -54,9 +54,12 @@ Do NOT announce that you are querying — use this tool silently and present the
     };
   }
 
-  async execute(params) {
+  async execute(params, context = {}) {
     try {
-      const result = await this.queryService.query(params.query, { hint: params.hint || null });
+      const result = await this.queryService.query(params.query, {
+        hint: params.hint || null,
+        access: context.dataAccess || null,
+      });
       if (!result.success) {
         // "This database has no such table" is a real answer, not a
         // malfunction. Carry the explanation and the tables that were searched

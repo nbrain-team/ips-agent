@@ -4,6 +4,7 @@
  * regulation names, proper nouns).
  */
 const { hybridSearch } = require('../services/hybridSearch');
+const { searchScope } = require('../services/dataAccess');
 
 module.exports = {
   name: 'hybrid_search',
@@ -23,7 +24,10 @@ Examples: "NEC requirements referenced in our docs", "ISNetworld requirements", 
   },
   async execute(params, context) {
     try {
-      const results = await hybridSearch(context.dbPool, params.query, { topK: params.top_k || 10 });
+      const results = await hybridSearch(context.dbPool, params.query, {
+        topK: params.top_k || 10,
+        scope: searchScope(context.dataAccess || null),
+      });
       return {
         success: true,
         data: results.map((r) => ({

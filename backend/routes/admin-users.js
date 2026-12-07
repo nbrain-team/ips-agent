@@ -1,22 +1,57 @@
 /**
  * /api/admin/users — user management: list, create, set role, activate,
- * reset/set password. Admin (or user_manager for non-role changes).
+ * reset/set password, and data-source permissions. Admin (or user_manager for
+ * non-role changes). Data-source permissions are admin-only.
  */
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const requireAdminFactory = require('../middleware/requireAdmin');
 const requireUserManagerFactory = require('../middleware/requireUserManager');
+const dataAccess = require('../agentic/services/dataAccess');
 
-module.exports = function adminUsersRoutes(dbPool) {
+const ROLES = ['user', 'user_manager', 'admin'];
+
+module.exports = function adminUsersRoutes(dbPool, billingDbPool = null) {
   const router = express.Router();
   const requireAdmin = requireAdminFactory(dbPool);
   const requireUserManager = requireUserManagerFactory(dbPool);
 
+  async function audit(actorId, targetId, action, details) {
+    await dbPool
+      .query(
+        `INSERT INTO user_admin_audit (actor_user_id, target_user_id, action, details)
+         VALUES ($1, $2, $3, $4)`,
+        [actorId || null, targetId || null, action, details ? JSON.stringify(details) : null]
+      )
+      .catch((err) => console.warn(`user_admin_audit insert failed: ${err.message}`));
+  }
+
+  async function saveDataSources(userId, sources, actorId) {
+    if (sources === null) {
+      await dbPool.query('DELETE FROM user_data_access WHERE user_id = $1', [userId]);
+      return;
+    }
+    await dbPool.query(
+      `INSERT INTO user_data_access (user_id, sources, updated_by, updated_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (user_id) DO UPDATE
+         SET sources = EXCLUDED.sources, updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+      [userId, sources, actorId]
+    );
+  }
+
+  router.get('/data-sources', requireUserManager, (_req, res) => {
+    res.json({ sources: dataAccess.catalog({ billingDbPool }) });
+  });
+
   router.get('/', requireUserManager, async (_req, res) => {
     const result = await dbPool.query(
-      `SELECT id, email, name, role, is_active, must_change_password, created_at
-       FROM users ORDER BY created_at ASC`
+      `SELECT u.id, u.email, u.name, u.role, u.is_active, u.must_change_password, u.created_at,
+              a.sources AS data_sources, a.updated_at AS data_sources_updated_at
+       FROM users u
+       LEFT JOIN user_data_access a ON a.user_id = u.id
+       ORDER BY u.created_at ASC`
     );
     res.json(result.rows);
   });
@@ -28,9 +63,20 @@ module.exports = function adminUsersRoutes(dbPool) {
     // to admin (they can see all mailboxes). IPS-domain users default to 'user'.
     const domain = (process.env.SSO_ALLOWED_DOMAIN || 'ipsaecorp.com').toLowerCase();
     const defaultRole = email.toLowerCase().endsWith(`@${domain}`) ? 'user' : 'admin';
-    const finalRole = ['user', 'user_manager', 'admin'].includes(role) ? role : defaultRole;
+    const finalRole = ROLES.includes(role) ? role : defaultRole;
     if (finalRole === 'admin' && req.user.role !== 'admin') {
       return res.status(403).json({ error: 'Only admins can create admins' });
+    }
+    let sources = null;
+    if (req.body?.data_sources !== undefined) {
+      if (req.user.role !== 'admin') {
+        return res.status(403).json({ error: 'Only admins can set data-source permissions' });
+      }
+      try {
+        sources = dataAccess.normalizeSources(req.body.data_sources);
+      } catch (err) {
+        return res.status(400).json({ error: err.message });
+      }
     }
     const tempPassword = password || crypto.randomBytes(9).toString('base64url');
     const hash = await bcrypt.hash(tempPassword, 12);
@@ -41,7 +87,10 @@ module.exports = function adminUsersRoutes(dbPool) {
          RETURNING id, email, name, role`,
         [email, name || null, hash, finalRole]
       );
-      res.json({ user: result.rows[0], temp_password: tempPassword });
+      const user = result.rows[0];
+      if (sources !== null && finalRole !== 'admin') await saveDataSources(user.id, sources, req.user.id);
+      await audit(req.user.id, user.id, 'user_created', { role: finalRole, data_sources: sources });
+      res.json({ user: { ...user, data_sources: finalRole === 'admin' ? null : sources }, temp_password: tempPassword });
     } catch (err) {
       if (err.code === '23505') return res.status(409).json({ error: 'Email already exists' });
       throw err;
@@ -50,6 +99,9 @@ module.exports = function adminUsersRoutes(dbPool) {
 
   router.put('/:id', requireAdmin, async (req, res) => {
     const { role, is_active, name } = req.body || {};
+    if (role !== undefined && !ROLES.includes(role)) {
+      return res.status(400).json({ error: `role must be one of: ${ROLES.join(', ')}` });
+    }
     const sets = [];
     const params = [];
     if (role !== undefined) { params.push(role); sets.push(`role = $${params.length}`); }
@@ -66,7 +118,24 @@ module.exports = function adminUsersRoutes(dbPool) {
        RETURNING id, email, name, role, is_active`,
       params
     );
+    if (!result.rowCount) return res.status(404).json({ error: 'User not found' });
+    await audit(req.user.id, result.rows[0].id, 'user_updated', { role, is_active, name });
     res.json(result.rows[0]);
+  });
+
+  // data_sources: null = every source; [] or a list = only those.
+  router.put('/:id/data-access', requireAdmin, async (req, res) => {
+    let sources;
+    try {
+      sources = dataAccess.normalizeSources(req.body?.data_sources);
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+    const target = await dbPool.query('SELECT id, role FROM users WHERE id = $1', [req.params.id]);
+    if (!target.rowCount) return res.status(404).json({ error: 'User not found' });
+    await saveDataSources(target.rows[0].id, sources, req.user.id);
+    await audit(req.user.id, target.rows[0].id, 'data_access_updated', { data_sources: sources });
+    res.json({ id: target.rows[0].id, data_sources: sources });
   });
 
   router.post('/:id/reset-password', requireUserManager, async (req, res) => {
@@ -78,6 +147,7 @@ module.exports = function adminUsersRoutes(dbPool) {
        WHERE id = $2`,
       [hash, req.params.id]
     );
+    await audit(req.user.id, parseInt(req.params.id, 10) || null, 'password_reset', null);
     res.json({ success: true, temp_password: newPassword });
   });
 

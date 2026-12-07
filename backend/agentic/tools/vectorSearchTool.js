@@ -3,6 +3,7 @@
  * (ipsaecorp.com content, SOPs, safety manuals, ingested documents).
  */
 const { vectorSearch } = require('../services/hybridSearch');
+const { searchScope } = require('../services/dataAccess');
 const clientConfig = require('../config/client-config');
 
 module.exports = {
@@ -27,6 +28,7 @@ Examples: "what hydro excavation services does IPS offer?", "what is our safety 
       const results = await vectorSearch(context.dbPool, params.query, {
         topK: params.top_k || cfg.top_k || 10,
         minSimilarity: cfg.min_similarity ?? 0.3,
+        scope: searchScope(context.dataAccess || null),
       });
       return {
         success: true,

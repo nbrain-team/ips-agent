@@ -18,6 +18,7 @@ const businessTime = require('../config/businessTime');
 const { isExcludedTable, splitQualified, columnNote, VIEW_SCHEMAS, DATA_TABLES_SQL } = require('./TableMetadataVectorization');
 const { llmHttpsAgent } = require('../utils/httpAgent');
 const { withRetry, sanitizeAnthropicParams } = require('../utils/anthropicRetry');
+const dataAccess = require('./dataAccess');
 
 const FORBIDDEN_SQL =
   /\b(DROP|DELETE|UPDATE|INSERT|ALTER|CREATE|TRUNCATE|GRANT|REVOKE|COPY|VACUUM|COMMENT|EXECUTE|DO|CALL|MERGE|LOCK|LISTEN|NOTIFY|REFRESH|REINDEX|CLUSTER|CHECKPOINT|SECURITY|PREPARE|DEALLOCATE|DECLARE|RESET|SHOW)\b/i;
@@ -144,11 +145,13 @@ class MultiSourceQueryService {
     });
   }
 
-  async getAllTables() {
+  /** @param {Set<string>|null} [access] granted data-source keys; null = every source */
+  async getAllTables(access = null) {
     const res = await this.dataPool.query(DATA_TABLES_SQL, [VIEW_SCHEMAS]);
     return res.rows
       .filter((r) => !isExcludedTable(r.table_schema, r.table_name))
-      .map((r) => (r.table_schema === 'public' ? r.table_name : `${r.table_schema}.${r.table_name}`));
+      .map((r) => (r.table_schema === 'public' ? r.table_name : `${r.table_schema}.${r.table_name}`))
+      .filter((name) => dataAccess.tableAllowed(access, this.sourceTag, name));
   }
 
   /** Build the schema context block the SQL-writer model sees. */
@@ -344,7 +347,7 @@ QUESTION: ${question}`;
    * @param {number} [opts.cellBudget]  further limits rows to cellBudget / column count
    * @param {number} [opts.timeoutMs]   statement timeout (default 30s)
    */
-  async executeQuery(sql, { rowCap = null, cellBudget = null, timeoutMs = STATEMENT_TIMEOUT_MS } = {}) {
+  async executeQuery(sql, { rowCap = null, cellBudget = null, timeoutMs = STATEMENT_TIMEOUT_MS, access = null } = {}) {
     let cap = rowCap || MultiSourceQueryService.rowCapFor(sql);
     const body = sql.trim().replace(/;\s*$/, '');
     // Defense in depth: run inside a READ ONLY transaction so even SQL that
@@ -353,6 +356,7 @@ QUESTION: ${question}`;
     try {
       await client.query('BEGIN TRANSACTION READ ONLY');
       await client.query(`SET LOCAL statement_timeout = ${Math.max(1000, parseInt(timeoutMs, 10) || STATEMENT_TIMEOUT_MS)}`);
+      await dataAccess.assertStatementAllowed(client, body, this.sourceTag, access);
       if (cellBudget) {
         const shape = await client.query(`SELECT * FROM (\n${body}\n) AS _shape LIMIT 0`);
         cap = Math.max(1, Math.min(cap, Math.floor(cellBudget / Math.max(1, shape.fields.length))));
@@ -431,11 +435,21 @@ QUESTION: ${question}`;
    * @param {string} [opts.purpose]  'answer' (bounded, default) or 'export' (every row)
    * @param {object} [opts.limits]   executeQuery options: rowCap, cellBudget, timeoutMs
    */
-  async query(question, { hint = null, purpose = 'answer', limits = {} } = {}) {
+  async query(question, { hint = null, purpose = 'answer', limits = {}, access = null } = {}) {
     const started = Date.now();
     let sql = null;
+    limits = { ...limits, access };
     try {
-      const live = new Set(await this.getAllTables());
+      const live = new Set(await this.getAllTables(access));
+      if (access && live.size === 0) {
+        return {
+          success: false,
+          error: 'This account does not have permission to use any data in this database. An IPS admin can grant access in User management.',
+          unanswerable: true,
+          rows: [],
+          rowCount: 0,
+        };
+      }
       let relevant = this.widenTables(
         await this.tableRouter.discoverRelevantTables(question, { limit: 6, hint }),
         question,
@@ -444,7 +458,7 @@ QUESTION: ${question}`;
       );
       if (!relevant.length) {
         // Vectors not built yet — fall back to live table list with schema
-        const tables = await this.getAllTables();
+        const tables = await this.getAllTables(access);
         relevant = tables.slice(0, 8).map((t) => ({ table_name: t, row_count: '?', columns_json: [], sample_rows_json: [] }));
       }
       if (!relevant.length) {
@@ -501,7 +515,10 @@ QUESTION: ${question}`;
         // failing over — the first query ran fine and legitimately found
         // nothing, which is an answer.
         if (retry.sql) {
-          const retryRun = await this.executeQuery(retry.sql, limits);
+          const retryRun = await this.executeQuery(retry.sql, limits).catch((err) => {
+            if (err.accessDenied) return { rows: [] };
+            throw err;
+          });
           if (retryRun.rows.length > 0) {
             sql = retry.sql;
             run = retryRun;

@@ -6,12 +6,15 @@
  */
 const express = require('express');
 const requireAuthFactory = require('../middleware/requireAuth');
+const dataAccess = require('../agentic/services/dataAccess');
 
 module.exports = function dataInventoryRoutes(dbPool, billingDbPool) {
   const router = express.Router();
   const requireAuth = requireAuthFactory(dbPool);
 
-  router.get('/', requireAuth, async (_req, res) => {
+  router.get('/', requireAuth, async (req, res) => {
+    const access = dataAccess.allowedSet(req.user);
+    const scope = dataAccess.searchScope(access);
     try {
       const tables = await dbPool
         .query(
@@ -55,7 +58,17 @@ module.exports = function dataInventoryRoutes(dbPool, billingDbPool) {
         .accountStatus(dbPool)
         .catch(() => []);
 
-      const rows = tables.rows.map((t) => ({
+      knowledge.rows = knowledge.rows.filter((k) =>
+        k.category === 'meeting_transcript' ? scope.transcripts : scope.knowledgeBase
+      );
+      if (!scope.transcripts) {
+        meetings.rows = [];
+        zoomAccounts.length = 0;
+      }
+
+      const rows = tables.rows
+        .filter((t) => dataAccess.tableAllowed(access, t.source_tag, t.table_name))
+        .map((t) => ({
         ...t,
         // Freshest data point inside the table (max of its primary date column)
         data_through: t.date_range_json?.max || null,

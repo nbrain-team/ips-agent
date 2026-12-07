@@ -26,6 +26,7 @@ const { validateOutput } = require('./outputValidators');
 const { ungroundedAmounts, FAKE_DATA_BLOCK } = require('./groundingGate');
 const { scoreResponse } = require('./confidenceScoring');
 const { recordTrace } = require('./agentTrace');
+const dataAccess = require('./dataAccess');
 const { withRetry, sanitizeAnthropicParams, isRetryable } = require('../utils/anthropicRetry');
 const { llmHttpsAgent } = require('../utils/httpAgent');
 
@@ -139,6 +140,7 @@ Returns up to ${SmartDatabaseTool.MAX_ROWS} rows for lists and ${SmartDatabaseTo
       userMessage, conversationHistory, sessionId, userId, user, clientId, projectId,
       streamCallback, imageAttachments, documentAttachments,
       analysis, outputGuidance, startedAt, conversationSummary, agentModule, isCancelled,
+      dataAccess: dataAccess.allowedSet(user),
     };
 
     // 4. Route
@@ -212,8 +214,9 @@ Returns up to ${SmartDatabaseTool.MAX_ROWS} rows for lists and ${SmartDatabaseTo
       feedbackGuidance,
       conversationSummary: ctx.conversationSummary,
       agentModule: ctx.agentModule,
+      dataAccess: ctx.dataAccess,
     });
-    const tools = this.toolRegistry.getToolSchemas();
+    const tools = this.toolSchemasFor(ctx);
     const maxTokens = Math.min(analysis.token_allocation, HARD_TOKEN_CAP);
 
     // Build message list: history + current message (with vision/doc blocks).
@@ -325,20 +328,7 @@ Returns up to ${SmartDatabaseTool.MAX_ROWS} rows for lists and ${SmartDatabaseTo
             type: 'progress',
             data: { step: toolCallCount, total: MAX_TOOL_CALLS, tool: tu.name, status: 'running' },
           });
-          const tool = this.toolRegistry.get(tu.name);
-          let result;
-          if (!tool) {
-            result = { success: false, error: `Unknown tool: ${tu.name}` };
-          } else {
-            try {
-              result = await tool.execute(tu.input, {
-                userId, clientId: ctx.clientId, projectId: ctx.projectId, sessionId, dbPool: this.dbPool,
-                userEmail: ctx.user?.email, userRole: ctx.user?.role,
-              });
-            } catch (err) {
-              result = { success: false, error: err.message };
-            }
-          }
+          const result = await this.runTool(tu.name, tu.input, ctx);
           toolResults.push({ tool: tu.name, success: !!result.success, confidence: result.confidence });
 
           if (result.success && result.source_type) {
@@ -507,7 +497,7 @@ Returns up to ${SmartDatabaseTool.MAX_ROWS} rows for lists and ${SmartDatabaseTo
   async processWithPlan(ctx) {
     const { userMessage, streamCallback, startedAt } = ctx;
 
-    const plan = await this.generateExecutionPlan(userMessage, ctx.conversationHistory);
+    const plan = await this.generateExecutionPlan(userMessage, ctx.conversationHistory, ctx.dataAccess);
     streamCallback({ type: 'plan', data: { ...plan, mode: 'plan' } });
 
     const stepResults = [];
@@ -519,21 +509,7 @@ Returns up to ${SmartDatabaseTool.MAX_ROWS} rows for lists and ${SmartDatabaseTo
         type: 'progress',
         data: { step: i + 1, total: plan.steps.length, tool: step.tool, status: 'running' },
       });
-      const tool = this.toolRegistry.get(step.tool);
-      let result;
-      if (!tool) {
-        result = { success: false, error: `Unknown tool: ${step.tool}` };
-      } else {
-        try {
-          result = await tool.execute(step.input || {}, {
-            userId: ctx.userId, clientId: ctx.clientId, projectId: ctx.projectId,
-            sessionId: ctx.sessionId, dbPool: this.dbPool,
-            userEmail: ctx.user?.email, userRole: ctx.user?.role,
-          });
-        } catch (err) {
-          result = { success: false, error: err.message };
-        }
-      }
+      const result = await this.runTool(step.tool, step.input || {}, ctx);
       toolResults.push({ tool: step.tool, success: !!result.success, confidence: result.confidence });
       if (result.success && result.source_type) {
         sources.push({ type: result.source_type, tool: step.tool, confidence: result.confidence ?? null });
@@ -556,9 +532,10 @@ Returns up to ${SmartDatabaseTool.MAX_ROWS} rows for lists and ${SmartDatabaseTo
     });
   }
 
-  async generateExecutionPlan(userMessage, conversationHistory = []) {
+  async generateExecutionPlan(userMessage, conversationHistory = [], access = null) {
     const toolList = this.toolRegistry
       .getAll()
+      .filter((t) => dataAccess.toolAllowed(access, t.name))
       .map((t) => `- ${t.name}: ${String(t.description || '').split('\n')[0]}`)
       .join('\n');
     // Recent history so "that", "it", "the report we discussed" resolve
@@ -657,7 +634,7 @@ Return ONLY JSON: {"goal": "...", "steps": [{"tool": "tool_name", "description":
     const params = sanitizeAnthropicParams({
       model: this.model,
       max_tokens: HARD_TOKEN_CAP,
-      system: this.buildToolUseSystemPrompt({ memories: [], outputGuidance: ctx.outputGuidance }),
+      system: this.buildToolUseSystemPrompt({ memories: [], outputGuidance: ctx.outputGuidance, dataAccess: ctx.dataAccess }),
       messages: [
         {
           role: 'user',
@@ -679,7 +656,7 @@ Return ONLY JSON: {"goal": "...", "steps": [{"tool": "tool_name", "description":
 
   /** A bounded mini tool-loop for one sub-question (max 5 tool calls, no streaming). */
   async _researchSubQuestion(question, ctx, toolResults, sources) {
-    const tools = this.toolRegistry.getToolSchemas();
+    const tools = this.toolSchemasFor(ctx);
     const messages = [{ role: 'user', content: question }];
     let calls = 0;
 
@@ -687,7 +664,7 @@ Return ONLY JSON: {"goal": "...", "steps": [{"tool": "tool_name", "description":
       const params = sanitizeAnthropicParams({
         model: this.model,
         max_tokens: 4000,
-        system: this.buildToolUseSystemPrompt({ memories: [], outputGuidance: '' }),
+        system: this.buildToolUseSystemPrompt({ memories: [], outputGuidance: '', dataAccess: ctx.dataAccess }),
         messages,
         tools,
       });
@@ -698,19 +675,7 @@ Return ONLY JSON: {"goal": "...", "steps": [{"tool": "tool_name", "description":
         const resultBlocks = [];
         for (const tu of response.content.filter((b) => b.type === 'tool_use')) {
           calls++;
-          const tool = this.toolRegistry.get(tu.name);
-          let result;
-          try {
-            result = tool
-              ? await tool.execute(tu.input, {
-                  userId: ctx.userId, clientId: ctx.clientId, projectId: ctx.projectId,
-                  sessionId: ctx.sessionId, dbPool: this.dbPool,
-                  userEmail: ctx.user?.email, userRole: ctx.user?.role,
-                })
-              : { success: false, error: `Unknown tool: ${tu.name}` };
-          } catch (err) {
-            result = { success: false, error: err.message };
-          }
+          const result = await this.runTool(tu.name, tu.input, ctx);
           toolResults.push({ tool: tu.name, success: !!result.success, confidence: result.confidence });
           if (result.success && result.source_type) {
             sources.push({ type: result.source_type, tool: tu.name, confidence: result.confidence ?? null });
@@ -905,6 +870,37 @@ Rewrite the answer fixing the flagged issues. Keep everything that is well-suppo
   }
 
   // ==========================================================================
+  // Tools, scoped to the user's data-source permissions
+  // ==========================================================================
+  toolSchemasFor(ctx) {
+    return this.toolRegistry.getToolSchemas().filter((t) => dataAccess.toolAllowed(ctx.dataAccess, t.name));
+  }
+
+  /** Every tool call goes through here so a hidden tool can't be run by name. */
+  async runTool(name, input, ctx) {
+    const tool = this.toolRegistry.get(name);
+    if (!tool) return { success: false, error: `Unknown tool: ${name}` };
+    if (!dataAccess.toolAllowed(ctx.dataAccess, name)) {
+      const needs = (dataAccess.TOOL_SOURCES[name] || []).map(dataAccess.labelOf).join(' / ');
+      return {
+        success: false,
+        accessDenied: true,
+        error: `Access denied: ${name} needs ${needs}, which this account does not have permission to use. An IPS admin can grant it in User management.`,
+      };
+    }
+    try {
+      return await tool.execute(input, {
+        userId: ctx.userId, clientId: ctx.clientId, projectId: ctx.projectId,
+        sessionId: ctx.sessionId, dbPool: this.dbPool,
+        userEmail: ctx.user?.email, userRole: ctx.user?.role,
+        dataAccess: ctx.dataAccess,
+      });
+    } catch (err) {
+      return { success: false, error: err.message };
+    }
+  }
+
+  // ==========================================================================
   // Prompt assembly
   // ==========================================================================
   buildToolUseSystemPrompt({
@@ -913,6 +909,7 @@ Rewrite the answer fixing the flagged issues. Keep everything that is well-suppo
     feedbackGuidance = '',
     conversationSummary = null,
     agentModule = null,
+    dataAccess: access = null,
   } = {}) {
     const parts = [
       [
@@ -945,49 +942,57 @@ Rewrite the answer fixing the flagged issues. Keep everything that is well-suppo
       parts.push(`OUTPUT FORMAT GUIDANCE (apply when relevant):\n${outputGuidance}`);
     }
 
-    // AVAILABLE DATA — reflects what is actually wired today (Part 11).
-    const dataLines = [
-      'AVAILABLE DATA:',
+    // AVAILABLE DATA — reflects what is actually wired today (Part 11) and
+    // what this user has been granted (dataAccess).
+    const has = (key) => !access || access.has(key);
+    const dataLines = ['AVAILABLE DATA:'];
+    if (has('transcripts')) dataLines.push(
       '- query_operational_database → the AI platform Postgres. Contains meeting_transcripts (Read.ai + Otter.ai + Zoom cloud-recording meetings: title, dates, participants, summaries, action items, full transcript text, source column; Zoom rows have source = \'zoom\' and source_account = which IPS Zoom account (corporate, cayton_baxley, ...; every Zoom knowledge-base chunk header names the account too, e.g. "Meeting (zoom, Cayton Baxley account)"), and audio/video-only Zoom recordings have no transcript_text).',
-    ];
-    if (this.billingDbPool) {
-      dataLines.push(
-        `- query_billing_database → the IPS Billing platform (READ-ONLY). This holds nearly ALL IPS business data:
-  • Field tickets & billing: ips_cb.field_tickets, ips_cb.field_ticket_lines, ips_cb.invoices (SAP doc numbers, PO/AFE, totals, paid status), ips_cb.exceptions (AI-classified billing exceptions), ips_cb.customers (SAP card codes, portal type e.g. Ariba)
-  • Fleet/GPS (Motive): ips_cb.motive_driving_periods (vehicle_unit, driver_name, origins/destinations, miles; Jul 6, 2026 onward, active units only), ips_cb.gps_snapshots
-  • Payroll/time (Paycom): paycom_time_entries, ips_cb.payroll_dsr_truth (GPS vs DSR minutes by crew/day). Time punches only — not the Paycom employee master, so not headcount
-  • Safety (KPA): ips_cb.jsa_records (job sites, hazards, PPE, employees)
-  • People/crews: ips_cb.persons, ips_cb.crews, ips_cb.crew_members, ips_cb.employee_vehicle_map`
-      );
+    );
+    if (this.billingDbPool && dataAccess.toolAllowed(access, 'query_billing_database')) {
+      const billingBullets = [
+        has('billing') && `  • Field tickets & billing: ips_cb.field_tickets, ips_cb.field_ticket_lines, ips_cb.invoices (SAP doc numbers, PO/AFE, totals, paid status), ips_cb.exceptions (AI-classified billing exceptions), ips_cb.customers (SAP card codes, portal type e.g. Ariba)`,
+        has('motive') && `  • Fleet/GPS (Motive): ips_cb.motive_driving_periods (vehicle_unit, driver_name, origins/destinations, miles; Jul 6, 2026 onward, active units only), ips_cb.gps_snapshots`,
+        has('paycom') && `  • Payroll/time (Paycom): paycom_time_entries, ips_cb.payroll_dsr_truth (GPS vs DSR minutes by crew/day). Time punches only — not the Paycom employee master, so not headcount`,
+        has('kpa') && `  • Safety (KPA): ips_cb.jsa_records (job sites, hazards, PPE, employees)`,
+        has('billing') && `  • People/crews: ips_cb.persons, ips_cb.crews, ips_cb.crew_members, ips_cb.employee_vehicle_map`,
+      ].filter(Boolean);
+      dataLines.push(`- query_billing_database → the IPS Billing platform (READ-ONLY). This holds nearly ALL IPS business data:\n${billingBullets.join('\n')}`);
       dataLines.push(
         'ROUTING: field tickets, invoices, billing, customers, fleet/Motive/vehicles, payroll/Paycom/hours, safety/JSA, crews → query_billing_database. Meeting/transcript questions → search the knowledge base (hybrid_search) first, or query_operational_database meeting_transcripts for date/participant filters.'
       );
     }
-    dataLines.push(
+    if (dataAccess.toolAllowed(access, 'export_query_result')) dataLines.push(
       '- export_query_result → the FULL result of a data question as a downloadable .xlsx (source "primary" = query_operational_database, "billing" = query_billing_database). The query tools return at most 250 list rows / 2,000 aggregated rows; use export for "all", "every", "full list", "export", "spreadsheet", or anything beyond a few hundred rows, then answer with its summary (row count, totals, preview) and the download link.'
     );
-    dataLines.push('- hybrid_search / vector_search → the IPS knowledge base (ipsaecorp.com content, meeting transcripts, uploaded documents).');
-    dataLines.push('- search_user_emails → the asking user\'s synced Microsoft 365 email, including extracted attachment text (admins can search all mailboxes).');
-    dataLines.push('- search_calendar → live Microsoft 365 calendar (own calendar; admins can view others).');
-    dataLines.push('- search_files → live OneDrive/SharePoint file search (own drive; admins can search others).');
-    if (require('./sapB1History').isConfigured()) {
+    if (has('knowledge_base') || has('transcripts')) dataLines.push('- hybrid_search / vector_search → the IPS knowledge base (ipsaecorp.com content, meeting transcripts, uploaded documents).');
+    if (has('email')) dataLines.push('- search_user_emails → the asking user\'s synced Microsoft 365 email, including extracted attachment text (admins can search all mailboxes).');
+    if (has('calendar')) dataLines.push('- search_calendar → live Microsoft 365 calendar (own calendar; admins can view others).');
+    if (has('files')) dataLines.push('- search_files → live OneDrive/SharePoint file search (own drive; admins can search others).');
+    if (has('sap_b1') && require('./sapB1History').isConfigured()) {
       dataLines.push(
         `- SAP Business One HISTORY (2017 → July 31, 2026; S/4HANA from August 1, 2026), via query_operational_database: field tickets, receivables, payables/vendor spend, payments and the general ledger. This is the complete legacy record — use it for any question before August 2026, audits, and "earliest/oldest" questions.\n  ${require('./sapB1History').catalogText()}`
       );
     }
-    if (require('./sapS4Sync').isConfigured()) {
+    if (has('sap_s4') && require('./sapS4Sync').isConfigured()) {
       dataLines.push(
         `- SAP S/4HANA (August 1, 2026 onward), via query_operational_database. General ledger questions for any period → hint "sap.gl_lines" (B1 before the cutover, S/4 from it, never both for the same date).\n  ${require('./sapS4Sync').catalogText()}`
       );
     }
-    if (require('./fieldvu').isConfigured()) {
+    if (has('fieldvu') && require('./fieldvu').isConfigured()) {
       dataLines.push(
         '- query_fieldvu → FieldVu Cloud LIVE (IPS field-service platform on SAP S/4HANA since the 2026 cutover; first tickets Feb 6, 2026): jobs, equipment, field tickets (headers + detail), work orders, workers, customers, items, material inventory, price lists, branches. Use for CURRENT field-ops questions ("open tickets this week", "active jobs for XTO"). FieldVu is NOT SAP B1 and holds nothing before Feb 2026 — history lives in sap_b1.*. FieldVu ticket headers are also stored in fieldvu.field_tickets for aggregation. B1 and FieldVu overlap in 2026 with different numbering: report them side by side, never summed.'
       );
     }
-    if (require('./paycomSync').isConfigured()) {
+    if (has('paycom') && require('./paycomSync').isConfigured()) {
       dataLines.push(
         '- Paycom EMPLOYEE MASTER via query_operational_database (hint "paycom.employees"): every IPS employee, active and terminated, with status, department/division, location, title, manager and hire/rehire/termination dates. Use it for headcount, rosters, "by department / by manager", tenure, and journeyman/apprentice counts. Work profile only: no pay, personal details or benefits. Hours and punches stay in query_billing_database.'
+      );
+    }
+    const denied = dataAccess.deniedLabels(access);
+    if (denied.length) {
+      dataLines.push(
+        `DATA ACCESS FOR THIS USER: an IPS admin has not granted this account ${denied.join(', ')}. Never answer from those sources or guess at their contents. If the question needs one, say plainly that the account does not have permission for it and that an admin can grant it in User management.`
       );
     }
     parts.push(dataLines.join('\n'));

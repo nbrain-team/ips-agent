@@ -198,6 +198,7 @@ Answer in chat with the summary and the download link. The link needs no login a
         hint: params.hint || null,
         purpose: 'export',
         limits: { rowCap: EXPORT_MAX_ROWS, cellBudget: EXPORT_MAX_CELLS, timeoutMs: EXPORT_TIMEOUT_MS },
+        access: context.dataAccess || null,
       });
       if (!result.success) {
         return {

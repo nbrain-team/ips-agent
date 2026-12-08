@@ -9,6 +9,7 @@
  */
 const crypto = require('crypto');
 const { embedText, toVectorLiteral } = require('../utils/embeddings');
+const { resolveFailures } = require('./ingestFailures');
 
 const CHUNK_CHARS = 2200;
 
@@ -85,10 +86,86 @@ function chunkTranscript(meeting) {
   return chunks;
 }
 
+/**
+ * Embeddings are computed before anything is written. Nov 7-20, 2026: with the
+ * OpenAI key revoked, every re-delivery deleted the meeting's chunks and then
+ * failed to embed, so 40 stored meetings dropped out of search; Zoom had also
+ * saved its new file_sig, so it never retried them.
+ */
 async function ingestMeeting(dbPool, payload) {
   const meeting = parsePayload(payload);
 
-  await dbPool.query(
+  const chunks = [];
+  for (const chunk of chunkTranscript(meeting)) {
+    chunks.push({
+      text: chunk,
+      hash: crypto.createHash('sha256').update(chunk).digest('hex'),
+      embedding: toVectorLiteral(await embedText(chunk)),
+    });
+  }
+
+  const marker = `readai:${meeting.sessionId}`;
+  const client = await dbPool.connect();
+  try {
+    await client.query('BEGIN');
+    await upsertMeeting(client, meeting, payload);
+    // Replace any previous chunks for this meeting (webhook re-delivery)
+    await client.query(`DELETE FROM website_content WHERE url = $1`, [marker]);
+    for (const c of chunks) {
+      await client.query(
+        `INSERT INTO website_content (url, title, content, category, source, embedding, content_hash)
+         VALUES ($1, $2, $3, 'meeting_transcript', $4, $5::vector, $6)
+         ON CONFLICT (content_hash) DO NOTHING`,
+        [
+          marker,
+          meeting.title,
+          c.text,
+          meeting.sourceAccountName ? `${meeting.source} · ${meeting.sourceAccountName}` : meeting.source,
+          c.embedding,
+          c.hash,
+        ]
+      );
+    }
+    await client.query(`UPDATE meeting_transcripts SET chunk_count = $1 WHERE session_id = $2`, [
+      chunks.length,
+      meeting.sessionId,
+    ]);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  await resolveFailures(dbPool, failureKeys(meeting));
+  console.log(`🎙️ ${meeting.source} ingested: "${meeting.title}" (${meeting.sessionId}) → ${chunks.length} chunks`);
+  return { sessionId: meeting.sessionId, title: meeting.title, chunks: chunks.length };
+}
+
+const FAILURE_SOURCE = { 'read.ai': 'readai', 'otter.ai': 'otter', zoom: 'zoom_sync' };
+
+/** The references the webhook routes and the Zoom sync record a failure of this meeting under. */
+function failureKeys(meeting) {
+  const source = FAILURE_SOURCE[meeting.source];
+  if (!source) return null;
+  const start = meeting.start ? new Date(meeting.start) : null;
+  const valid = start && !Number.isNaN(start.getTime());
+  if (source === 'zoom_sync') {
+    const at = valid ? start.toISOString().replace('.000Z', 'Z') : 'no date';
+    return { source, references: [`${meeting.sourceAccount}: ${meeting.title} (${at})`] };
+  }
+  return { source, references: [meeting.title, failureReference(meeting.title, meeting.start)] };
+}
+
+/** Webhook failures name the meeting and its day, so a recurring title does not clear another week's failure. */
+function failureReference(title, start) {
+  const d = start ? new Date(start) : null;
+  return d && !Number.isNaN(d.getTime()) ? `${title} (${d.toISOString().slice(0, 10)})` : String(title);
+}
+
+async function upsertMeeting(db, meeting, payload) {
+  await db.query(
     `INSERT INTO meeting_transcripts
        (session_id, source, title, meeting_start, meeting_end, owner_email, participants,
         summary, action_items, key_questions, topics, report_url, transcript_text, raw_payload,
@@ -111,39 +188,59 @@ async function ingestMeeting(dbPool, payload) {
       meeting.sourceAccount,
     ]
   );
-
-  // Replace any previous chunks for this meeting (webhook re-delivery)
-  const marker = `readai:${meeting.sessionId}`;
-  await dbPool.query(`DELETE FROM website_content WHERE url = $1`, [marker]);
-
-  const chunks = chunkTranscript(meeting);
-  let saved = 0;
-  for (const chunk of chunks) {
-    const hash = crypto.createHash('sha256').update(chunk).digest('hex');
-    const embedding = await embedText(chunk);
-    await dbPool.query(
-      `INSERT INTO website_content (url, title, content, category, source, embedding, content_hash)
-       VALUES ($1, $2, $3, 'meeting_transcript', $4, $5::vector, $6)
-       ON CONFLICT (content_hash) DO NOTHING`,
-      [
-        marker,
-        meeting.title,
-        chunk,
-        meeting.sourceAccountName ? `${meeting.source} · ${meeting.sourceAccountName}` : meeting.source,
-        toVectorLiteral(embedding),
-        hash,
-      ]
-    );
-    saved++;
-  }
-
-  await dbPool.query(`UPDATE meeting_transcripts SET chunk_count = $1 WHERE session_id = $2`, [
-    saved,
-    meeting.sessionId,
-  ]);
-
-  console.log(`🎙️ ${meeting.source} ingested: "${meeting.title}" (${meeting.sessionId}) → ${saved} chunks`);
-  return { sessionId: meeting.sessionId, title: meeting.title, chunks: saved };
 }
 
-module.exports = { ingestMeeting, parsePayload };
+/**
+ * Re-ingests stored meetings that have content but no search chunks, from the
+ * payload they arrived with. Stops at the first failure: when embeddings are
+ * down every meeting would fail the same way.
+ */
+async function reindexMissingChunks(dbPool, { limit = 20 } = {}) {
+  const { rows } = await dbPool.query(
+    `SELECT m.session_id, m.title, m.raw_payload
+       FROM meeting_transcripts m
+      WHERE length(COALESCE(m.transcript_text, '')) + length(COALESCE(m.summary, '')) > 200
+        AND m.raw_payload IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM website_content w WHERE w.url = 'readai:' || m.session_id)
+      ORDER BY m.meeting_start DESC NULLS LAST
+      LIMIT $1`,
+    [limit]
+  );
+  let fixed = 0;
+  for (const r of rows) {
+    try {
+      const payload = typeof r.raw_payload === 'string' ? JSON.parse(r.raw_payload) : r.raw_payload;
+      await ingestMeeting(dbPool, payload);
+      fixed++;
+    } catch (err) {
+      console.warn(`[meetings] re-index of "${r.title}" (${r.session_id}) failed: ${err.message}`);
+      break;
+    }
+  }
+  if (rows.length) console.log(`🎙️ Meetings missing from search: ${rows.length} found, ${fixed} re-indexed`);
+  const cleared = await clearIngestedFailures(dbPool);
+  return { missing: rows.length, fixed, cleared };
+}
+
+/** Webhook failures whose meeting has since been stored again and is searchable. */
+async function clearIngestedFailures(dbPool) {
+  const res = await dbPool
+    .query(
+      `UPDATE ingest_failures f SET resolved = TRUE, resolved_at = NOW()
+        WHERE f.resolved = FALSE AND f.source IN ('otter', 'readai')
+          AND EXISTS (
+            SELECT 1 FROM meeting_transcripts m
+             WHERE m.source = CASE f.source WHEN 'otter' THEN 'otter.ai' ELSE 'read.ai' END
+               AND (f.reference = m.title
+                    OR f.reference = m.title || ' (' || to_char(m.meeting_start AT TIME ZONE 'UTC', 'YYYY-MM-DD') || ')')
+               AND COALESCE(m.updated_at, m.created_at) > f.created_at
+               AND EXISTS (SELECT 1 FROM website_content w WHERE w.url = 'readai:' || m.session_id))`
+    )
+    .catch((err) => {
+      console.warn('ingest_failures sweep failed:', err.message);
+      return { rowCount: 0 };
+    });
+  return res.rowCount;
+}
+
+module.exports = { ingestMeeting, parsePayload, reindexMissingChunks, failureReference };

@@ -22,11 +22,12 @@ const SmartDatabaseTool = require('../tools/smartDatabaseTool');
 const ExportQueryTool = require('../tools/exportQueryTool');
 const deepResearch = require('./deepResearch');
 const { analyzeQuery } = require('./queryAnalyzer');
-const { validateOutput } = require('./outputValidators');
-const { ungroundedAmounts, FAKE_DATA_BLOCK } = require('./groundingGate');
+const { validateOutput, newFigures } = require('./outputValidators');
+const { ungroundedAmounts, unverifiedNote, FAKE_DATA_BLOCK } = require('./groundingGate');
 const { scoreResponse } = require('./confidenceScoring');
 const { recordTrace } = require('./agentTrace');
 const dataAccess = require('./dataAccess');
+const dataFreshness = require('./dataFreshness');
 const { withRetry, sanitizeAnthropicParams, isRetryable } = require('../utils/anthropicRetry');
 const { llmHttpsAgent } = require('../utils/httpAgent');
 
@@ -136,11 +137,14 @@ Returns up to ${SmartDatabaseTool.MAX_ROWS} rows for lists and ${SmartDatabaseTo
     // 3. Specialized agent module routing (estimating / QA / email / code)
     const agentModule = this.detectAgentModule(userMessage);
 
+    const access = dataAccess.allowedSet(user);
+    const freshness = await dataFreshness.promptBlock(this.dbPool, access).catch(() => '');
+
     const context = {
       userMessage, conversationHistory, sessionId, userId, user, clientId, projectId,
       streamCallback, imageAttachments, documentAttachments,
       analysis, outputGuidance, startedAt, conversationSummary, agentModule, isCancelled,
-      dataAccess: dataAccess.allowedSet(user),
+      dataAccess: access, freshness,
     };
 
     // 4. Route
@@ -215,6 +219,7 @@ Returns up to ${SmartDatabaseTool.MAX_ROWS} rows for lists and ${SmartDatabaseTo
       conversationSummary: ctx.conversationSummary,
       agentModule: ctx.agentModule,
       dataAccess: ctx.dataAccess,
+      freshness: ctx.freshness,
     });
     const tools = this.toolSchemasFor(ctx);
     const maxTokens = Math.min(analysis.token_allocation, HARD_TOKEN_CAP);
@@ -260,13 +265,7 @@ Returns up to ${SmartDatabaseTool.MAX_ROWS} rows for lists and ${SmartDatabaseTo
 
     // What an exact dollar figure in the answer may rest on: this message, the
     // earlier turns and their stored query results, and this turn's tool output.
-    const historyEvidence = [
-      ctx.conversationSummary || '',
-      ...conversationHistory.flatMap((m) => [
-        m.content || '',
-        m.structured_results ? (typeof m.structured_results === 'string' ? m.structured_results : JSON.stringify(m.structured_results)) : '',
-      ]),
-    ];
+    const historyEvidence = this._historyEvidence(ctx);
     const turnEvidence = [messageText || ''];
     // Figures read off an image are not in any text the check can see.
     let groundingChecked = Boolean(imageAttachments?.length);
@@ -442,9 +441,6 @@ Returns up to ${SmartDatabaseTool.MAX_ROWS} rows for lists and ${SmartDatabaseTo
           forceToolUse = toolCallCount === 0;
           continue;
         }
-      } else if (groundingIssue) {
-        const still = ungroundedAmounts(finalText, { evidence: turnEvidence, history: historyEvidence, derive: true });
-        groundingIssue.detail += still.length ? `; still unsupported after retry: ${still.join(', ')}` : '; resolved on retry';
       }
 
       if (!streamedText) {
@@ -461,7 +457,19 @@ Returns up to ${SmartDatabaseTool.MAX_ROWS} rows for lists and ${SmartDatabaseTo
       mode: 'tool_use',
       finalText, toolResults, sources, tokensUsed, toolCallCount, memories,
       structuredResults, streamCallback, startedAt, groundingIssue,
+      ungrounded: (text) => ungroundedAmounts(text, { evidence: turnEvidence, history: historyEvidence, derive: true }),
     });
+  }
+
+  /** Earlier turns, their stored query results and the rolling summary: what a figure in this turn's answer may come from. */
+  _historyEvidence(ctx) {
+    return [
+      ctx.conversationSummary || '',
+      ...(ctx.conversationHistory || []).flatMap((m) => [
+        m.content || '',
+        m.structured_results ? (typeof m.structured_results === 'string' ? m.structured_results : JSON.stringify(m.structured_results)) : '',
+      ]),
+    ];
   }
 
   /**
@@ -634,7 +642,7 @@ Return ONLY JSON: {"goal": "...", "steps": [{"tool": "tool_name", "description":
     const params = sanitizeAnthropicParams({
       model: this.model,
       max_tokens: HARD_TOKEN_CAP,
-      system: this.buildToolUseSystemPrompt({ memories: [], outputGuidance: ctx.outputGuidance, dataAccess: ctx.dataAccess }),
+      system: this.buildToolUseSystemPrompt({ memories: [], outputGuidance: ctx.outputGuidance, dataAccess: ctx.dataAccess, freshness: ctx.freshness }),
       messages: [
         {
           role: 'user',
@@ -664,7 +672,7 @@ Return ONLY JSON: {"goal": "...", "steps": [{"tool": "tool_name", "description":
       const params = sanitizeAnthropicParams({
         model: this.model,
         max_tokens: 4000,
-        system: this.buildToolUseSystemPrompt({ memories: [], outputGuidance: '', dataAccess: ctx.dataAccess }),
+        system: this.buildToolUseSystemPrompt({ memories: [], outputGuidance: '', dataAccess: ctx.dataAccess, freshness: ctx.freshness }),
         messages,
         tools,
       });
@@ -703,16 +711,22 @@ Return ONLY JSON: {"goal": "...", "steps": [{"tool": "tool_name", "description":
     const {
       mode, toolResults, sources, toolCallCount,
       memories, plan = null, subQuestions = [], structuredResults = [], startedAt,
-      groundingIssue = null,
+      groundingIssue = null, ungrounded = null,
     } = state;
     let { finalText, tokensUsed } = state;
     const { sessionId, userId, userMessage, analysis, streamCallback } = ctx;
 
-    let confidence = scoreResponse({ responseText: finalText, toolResults, sources });
+    const evidence = [userMessage, ...this._historyEvidence(ctx)];
+    const score = (text) =>
+      scoreResponse({
+        responseText: text, toolResults, sources,
+        restatesConversation: toolCallCount === 0 && /\d{3}|\d\.\d/.test(text) && newFigures(text, evidence).length === 0,
+      });
+    let confidence = score(finalText);
 
     let validation = null;
     if (agentFlags.validatorsEnabled()) {
-      validation = validateOutput(finalText, { toolCallCount, sources });
+      validation = validateOutput(finalText, { toolCallCount, sources, evidence });
     }
 
     // Self-correction: one revision pass when the answer scores low or the
@@ -736,14 +750,28 @@ Return ONLY JSON: {"goal": "...", "steps": [{"tool": "tool_name", "description":
           streamCallback({ type: 'response_chunk', data: { content: corrected.text } });
           finalText = corrected.text;
           tokensUsed += corrected.tokensUsed || 0;
-          confidence = scoreResponse({ responseText: finalText, toolResults, sources });
+          confidence = score(finalText);
           if (agentFlags.validatorsEnabled()) {
-            validation = validateOutput(finalText, { toolCallCount, sources });
+            validation = validateOutput(finalText, { toolCallCount, sources, evidence });
           }
           validation = { ...(validation || {}), self_corrected: true };
         }
       } catch (err) {
         console.warn('Self-correction pass failed (keeping original):', err.message);
+      }
+    }
+
+    // Figures still unsupported after the grounding retry reach the user
+    // flagged, never silently. Checked after self-correction, which can
+    // rewrite them.
+    if (groundingIssue && ungrounded) {
+      const still = ungrounded(finalText);
+      groundingIssue.detail += still.length ? `; still unsupported after retry: ${still.join(', ')}` : '; resolved on retry';
+      if (still.length) {
+        const note = unverifiedNote(still);
+        finalText += note;
+        streamCallback({ type: 'response_chunk', data: { content: note } });
+        confidence = Math.min(confidence, 0.45);
       }
     }
 
@@ -910,6 +938,7 @@ Rewrite the answer fixing the flagged issues. Keep everything that is well-suppo
     conversationSummary = null,
     agentModule = null,
     dataAccess: access = null,
+    freshness = '',
   } = {}) {
     const parts = [
       [
@@ -917,6 +946,7 @@ Rewrite the answer fixing the flagged issues. Keep everything that is well-suppo
         businessTime.promptBlock(),
         'This is the real current date. A conversation can stay open for days: when an earlier message says "today", it means the day it was sent, not now. Never take today\'s date from earlier messages or from timestamps in tool output.',
       ].join('\n'),
+      ...(freshness ? [freshness] : []),
       clientConfig.getSystemPrompt(agentModule || 'orchestrator_base'),
     ];
 

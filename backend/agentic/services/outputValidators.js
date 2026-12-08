@@ -12,17 +12,44 @@ const CLAIM_PATTERNS = [
   /\b100% (safe|accurate|certain)\b/i,
 ];
 
-function validateOutput(responseText, { toolCallCount = 0, sources = [] } = {}) {
+const FIGURE = /\d[\d,]*(?:\.\d+)?/g;
+const norm = (s) => s.replace(/,/g, '').replace(/\.0+$/, '');
+const isYear = (n) => /^(19|20)\d\d$/.test(n);
+
+/**
+ * Figures in the text that appear nowhere in the evidence. Years, and whole
+ * numbers under 100 (list positions, day counts, small tallies), are ignored.
+ */
+function newFigures(text, evidence) {
+  const known = new Set();
+  for (const t of evidence) for (const m of String(t || '').matchAll(FIGURE)) known.add(norm(m[0]));
+  const out = [];
+  for (const m of text.matchAll(FIGURE)) {
+    const n = norm(m[0]);
+    if (isYear(n) || known.has(n) || out.includes(m[0])) continue;
+    if (!n.includes('.') && Number(n) < 100) continue;
+    out.push(m[0]);
+  }
+  return out;
+}
+
+/**
+ * @param {string[]} evidence  the user's message and earlier turns. A reply
+ *   that only restates figures already in the chat ("PDF please") is not an
+ *   unsupported claim; Oct 2026 this check flagged 31 of 107 turns, mostly those.
+ */
+function validateOutput(responseText, { toolCallCount = 0, sources = [], evidence = [] } = {}) {
   const issues = [];
   const text = String(responseText || '');
 
-  // Unsupported-claim heuristic: specific numbers with no tool calls behind them
-  const hasNumbers = /\b\d{2,}([,.]\d+)?\b/.test(text);
-  if (hasNumbers && toolCallCount === 0 && sources.length === 0 && text.length > 400) {
-    issues.push({
-      type: 'unsupported_claims',
-      detail: 'Response contains specific figures but no tools/sources were used — verify numbers are not invented.',
-    });
+  if (toolCallCount === 0 && sources.length === 0 && text.length > 400) {
+    const unseen = newFigures(text, evidence);
+    if (unseen.length) {
+      issues.push({
+        type: 'unsupported_claims',
+        detail: `No tools or sources were used, and these figures are not in the conversation: ${unseen.slice(0, 6).join(', ')}${unseen.length > 6 ? ` (+${unseen.length - 6} more)` : ''}`,
+      });
+    }
   }
 
   for (const pattern of CLAIM_PATTERNS) {
@@ -44,4 +71,4 @@ function validateOutput(responseText, { toolCallCount = 0, sources = [] } = {}) 
   return { quality, issues };
 }
 
-module.exports = { validateOutput };
+module.exports = { validateOutput, newFigures };

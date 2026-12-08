@@ -95,4 +95,16 @@ function ungroundedAmounts(answer, { evidence = [], history = [], derive = true 
 /** The block the orchestrator attaches to history; a draft that writes one itself is imitating query output. */
 const FAKE_DATA_BLOCK = /\n*\[STRUCTURED DATA BEHIND THIS ANSWER[\s\S]*$/;
 
-module.exports = { ungroundedAmounts, claimedAmounts, FAKE_DATA_BLOCK };
+/**
+ * Appended to an answer whose figures are still unsupported after the retry.
+ * Oct 27, 2026: Q3 revenue by division and the September cancelled-invoice
+ * total went out with five such figures each and nothing told the reader.
+ */
+function unverifiedNote(figures) {
+  const list = figures.length > 1
+    ? `${figures.slice(0, -1).join(', ')} and ${figures[figures.length - 1]}`
+    : figures[0];
+  return `\n\n> **Check before using:** ${list} ${figures.length > 1 ? 'do' : 'does'} not match any query result in this chat, so ${figures.length > 1 ? 'they were' : 'it was'} likely added up or estimated by hand. Ask me to recompute ${figures.length > 1 ? 'them' : 'it'} from the source data before relying on ${figures.length > 1 ? 'them' : 'it'}.`;
+}
+
+module.exports = { ungroundedAmounts, claimedAmounts, unverifiedNote, FAKE_DATA_BLOCK };

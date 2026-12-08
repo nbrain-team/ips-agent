@@ -109,6 +109,7 @@ const KIND_OVERRIDES = {
   // exposes is greppable in one place.
   generate_pdf: { kind: 'write', modality: 'pdf' },
   create_task: { kind: 'write', modality: 'table' },
+  notify_nbrain: { kind: 'write', modality: 'text' },
   list_data_sources: { kind: 'read', modality: 'table' },
   // Writes a spreadsheet artifact, but changes no business data.
   export_query_result: { kind: 'read', modality: 'table' },

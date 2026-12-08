@@ -578,6 +578,14 @@ async function start() {
     console.log('🎥 Zoom recording sync disabled (no ZOOM_<LABEL>_ACCOUNT_ID / _CLIENT_ID / _CLIENT_SECRET set)');
   }
 
+  // 13b. Meetings stored without search chunks (an ingest that failed part-way):
+  //      re-indexed hourly from the payload they arrived with.
+  const { reindexMissingChunks } = require('./agentic/services/readaiIngest');
+  const runReindex = () =>
+    reindexMissingChunks(dbPool).catch((err) => console.warn('Meeting re-index failed:', err.message));
+  setTimeout(runReindex, 5 * 60000);
+  setInterval(runReindex, 3600000);
+
   // 14. AI provider health (Anthropic / OpenAI keys, Anthropic spend vs budget):
   //     hourly, emailing admins when a key dies, credit runs out or spend
   //     crosses a budget threshold.

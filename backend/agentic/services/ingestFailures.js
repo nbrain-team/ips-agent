@@ -17,4 +17,20 @@ async function recordFailure(dbPool, { source, reference = null, error, detail =
   }
 }
 
-module.exports = { recordFailure };
+/** Close open failures for something that has since gone through (a re-ingested meeting, a Zoom account that syncs again). */
+async function resolveFailures(dbPool, keys) {
+  if (!keys?.source || !keys.references?.length) return 0;
+  try {
+    const res = await dbPool.query(
+      `UPDATE ingest_failures SET resolved = TRUE, resolved_at = NOW()
+        WHERE resolved = FALSE AND source = $1 AND reference = ANY($2::text[])`,
+      [keys.source, keys.references]
+    );
+    return res.rowCount;
+  } catch (e) {
+    console.warn('ingest_failures resolve failed:', e.message);
+    return 0;
+  }
+}
+
+module.exports = { recordFailure, resolveFailures };

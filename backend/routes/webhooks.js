@@ -16,7 +16,7 @@
  */
 const express = require('express');
 const crypto = require('crypto');
-const { ingestMeeting } = require('../agentic/services/readaiIngest');
+const { ingestMeeting, failureReference } = require('../agentic/services/readaiIngest');
 const { recordFailure } = require('../agentic/services/ingestFailures');
 
 /**
@@ -92,7 +92,7 @@ module.exports = function webhooksRoutes(dbPool) {
       console.error('Read.ai ingest failed:', err.message);
       recordFailure(dbPool, {
         source: 'readai',
-        reference: payload?.session_title || payload?.title || payload?.session_id || 'unknown meeting',
+        reference: failureReference(payload?.title || payload?.session_title || payload?.session_id || 'unknown meeting', payload?.start_time),
         error: err.message,
       });
     });
@@ -140,7 +140,7 @@ module.exports = function webhooksRoutes(dbPool) {
       console.error('Otter ingest failed:', err.message);
       recordFailure(dbPool, {
         source: 'otter',
-        reference: p.title || p.session_id || 'unknown meeting',
+        reference: failureReference(p.title, p.start_time),
         error: err.message,
       });
       return res.status(500).json({ error: err.message });

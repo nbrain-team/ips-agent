@@ -257,6 +257,8 @@ const AR_SELECT = [
   'JournalMemo', 'CreationDate', 'UpdateDate', 'DocCurrency', 'Reference1', 'Reference2',
   'DocumentLines',
 ].join(',');
+// Delivery notes are not paid, and the Service Layer rejects a $select naming PaidToDate on them.
+const DELIVERY_SELECT = AR_SELECT.split(',').filter((f) => f !== 'PaidToDate').join(',');
 
 function mapArDocument(d) {
   const header = {
@@ -417,7 +419,7 @@ const DOC_ENTITIES = [
   { key: 'ar_credit_memos', path: 'CreditNotes', table: 'ar_credit_memos', linesTable: 'ar_credit_memo_lines',
     cols: AR_COLS, lineCols: ARL_COLS, lineKey: ['doc_entry', 'line_num'], map: mapArDocument, select: AR_SELECT },
   { key: 'delivery_notes', path: 'DeliveryNotes', table: 'delivery_notes', linesTable: 'delivery_note_lines',
-    cols: AR_COLS, lineCols: ARL_COLS, lineKey: ['doc_entry', 'line_num'], map: mapArDocument, select: AR_SELECT },
+    cols: AR_COLS, lineCols: ARL_COLS, lineKey: ['doc_entry', 'line_num'], map: mapArDocument, select: DELIVERY_SELECT },
   { key: 'ap_invoices', path: 'PurchaseInvoices', table: 'ap_invoices', linesTable: 'ap_invoice_lines',
     cols: AP_COLS, lineCols: APL_COLS, lineKey: ['doc_entry', 'line_num'], map: mapApDocument, select: AR_SELECT },
   { key: 'ap_credit_memos', path: 'PurchaseCreditNotes', table: 'ap_credit_memos', linesTable: 'ap_credit_memo_lines',

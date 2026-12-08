@@ -3,12 +3,17 @@
  * signals. Logged per message; powers /api/agent-chat/confidence.
  */
 
-function scoreResponse({ responseText, toolResults = [], sources = [] }) {
+/**
+ * @param {boolean} restatesConversation  no tools ran, but every figure in the
+ *   answer was already in the chat (a follow-up reshaping queried results).
+ *   Scored like a successful lookup instead of the 0.5 of an unsourced answer.
+ */
+function scoreResponse({ responseText, toolResults = [], sources = [], restatesConversation = false }) {
   let score = 0.5;
   const text = String(responseText || '');
 
   const successfulTools = toolResults.filter((t) => t.success);
-  if (successfulTools.length > 0) score += 0.2;
+  if (successfulTools.length > 0 || restatesConversation) score += 0.2;
   if (successfulTools.length > 2) score += 0.05;
 
   const toolConfidences = successfulTools.map((t) => t.confidence).filter((c) => typeof c === 'number');

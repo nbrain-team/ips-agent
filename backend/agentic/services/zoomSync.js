@@ -400,6 +400,7 @@ async function syncAllAccounts(pool) {
     const runner = new ZoomAccountSync(pool, account);
     try {
       const r = await runner.sync();
+      await require('./ingestFailures').resolveFailures(pool, { source: 'zoom_sync', references: [account.name] });
       console.log(`🎥 Zoom ${r.account}: ${r.ingested} meetings ingested of ${r.seen} recordings${r.backfill ? ' (history backfill)' : ''}${r.failed ? `, ${r.failed} failed` : ''}`);
       results.push(r);
     } catch (err) {

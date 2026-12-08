@@ -137,7 +137,7 @@ class MultiSourceQueryService {
     this.metadataPool = opts.metadataPool || dataPool;
     this.sourceTag = opts.sourceTag || 'primary';
     this.tableRouter = new TableRouter(this.metadataPool, this.sourceTag);
-    this.sqlModel = opts.sqlModel || process.env.ANTHROPIC_PRIMARY_MODEL || 'claude-opus-4-8';
+    this.sqlModel = opts.sqlModel || process.env.ANTHROPIC_PRIMARY_MODEL || 'claude-opus-5-5';
     this.anthropic = new Anthropic({
       apiKey: process.env.ANTHROPIC_API_KEY,
       httpAgent: llmHttpsAgent,

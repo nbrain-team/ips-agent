@@ -44,6 +44,12 @@ function sanitizeAnthropicParams(params) {
   // Claude Opus 4.x rejects the temperature param ("deprecated for this
   // model") — never send it on Anthropic calls.
   delete clean.temperature;
+  // Claude Opus 5.x rejects a forced tool_choice ("type \"tool\" and \"any\"
+  // are not supported for this model"); auto still lets it call the tool the
+  // prompt asks for.
+  if (/^claude-opus-5/.test(clean.model || '') && ['any', 'tool'].includes(clean.tool_choice?.type)) {
+    clean.tool_choice = { type: 'auto' };
+  }
   if (Array.isArray(clean.messages)) {
     clean.messages = clean.messages.filter(
       (m) => m && m.role && m.content !== undefined && m.content !== null && m.content !== ''

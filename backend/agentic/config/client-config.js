@@ -75,7 +75,7 @@ module.exports = {
   //  this file + modelRouter.MODEL_REGISTRY only.)
   // ==========================================================================
   AI_MODEL: {
-    primary: 'claude-opus-4-8',
+    primary: process.env.ANTHROPIC_PRIMARY_MODEL || 'claude-opus-5-5',
     content: 'gpt-5.5',
     fast: 'gpt-4.1-mini',
     long_context: 'gemini-2.5-pro',

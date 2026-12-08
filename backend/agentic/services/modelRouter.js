@@ -13,14 +13,14 @@ const { withRetry, sanitizeAnthropicParams } = require('../utils/anthropicRetry'
 const MODEL_REGISTRY = {
   'claude-primary': {
     provider: 'anthropic',
-    modelId: process.env.ANTHROPIC_PRIMARY_MODEL || 'claude-opus-4-8',
+    modelId: process.env.ANTHROPIC_PRIMARY_MODEL || 'claude-opus-5-5',
     strengths: ['tool_use', 'agentic', 'strategy', 'analysis'],
     maxTokens: 32000,
     costTier: 'high',
   },
   'claude-fast': {
     provider: 'anthropic',
-    modelId: process.env.ANTHROPIC_FAST_MODEL || 'claude-haiku-4-5',
+    modelId: process.env.ANTHROPIC_FAST_MODEL || 'claude-haiku-5-5',
     strengths: ['summarization', 'classification', 'titles'],
     maxTokens: 8192,
     costTier: 'low',

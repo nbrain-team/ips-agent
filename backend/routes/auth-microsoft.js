@@ -6,18 +6,21 @@
  * the session cookie lands on the web origin) → session cookie → /ai-chat.
  *
  * Provisioning rules:
- *  - @ipsaecorp.com sign-ins are auto-provisioned as role 'user'.
- *  - Non-ipsaecorp addresses are NOT auto-provisioned via SSO — admins are
- *    created manually (password login) and get the 'admin' role by default.
- *  - Existing users keep their current role; we just attach ms_object_id.
+ *  - Accounts are matched by Entra object id, then by any tenant-verified
+ *    address (mail, UPN, proxyAddresses), case-insensitive.
+ *  - Unknown sign-ins in an SSO_ALLOWED_DOMAIN domain (comma-separated,
+ *    default ipsaecorp.com) are auto-provisioned as role 'user' with NO data
+ *    sources until an admin grants them.
+ *  - Other addresses must be pre-created by an admin.
+ *  - Existing users keep their role and data access; we attach ms_object_id
+ *    and clear must_change_password (Microsoft proved who they are).
  */
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const { isConfigured, GRAPH } = require('../agentic/services/msGraph');
-
-const IPS_DOMAIN = (process.env.SSO_ALLOWED_DOMAIN || 'ipsaecorp.com').toLowerCase();
+const { allowedDomains, isAllowedDomain, graphAddresses, findMicrosoftUser, recordLogin } = require('../agentic/services/userAuth');
 
 const COOKIE_OPTS = {
   httpOnly: true,
@@ -36,6 +39,46 @@ function redirectUri() {
 
 module.exports = function microsoftAuthRoutes(dbPool) {
   const router = express.Router();
+
+  async function fetchMe(accessToken) {
+    const headers = { Authorization: `Bearer ${accessToken}` };
+    for (const select of ['id,displayName,mail,userPrincipalName,proxyAddresses', 'id,displayName,mail,userPrincipalName']) {
+      const res = await fetch(`${GRAPH}/me?$select=${select}`, { headers });
+      if (res.ok) return res.json();
+    }
+    return null;
+  }
+
+  // New SSO accounts start with an empty grant (no data sources).
+  async function provisionUser(me, email) {
+    const randomHash = await bcrypt.hash(crypto.randomBytes(24).toString('hex'), 12);
+    const client = await dbPool.connect();
+    try {
+      await client.query('BEGIN');
+      const created = await client.query(
+        `INSERT INTO users (email, name, password_hash, role, is_active, must_change_password, ms_object_id, auth_provider)
+         VALUES ($1, $2, $3, 'user', true, false, $4, 'microsoft') RETURNING *`,
+        [email, me.displayName || null, randomHash, me.id]
+      );
+      await client.query(
+        `INSERT INTO user_data_access (user_id, sources, updated_by, updated_at) VALUES ($1, '{}', NULL, NOW())`,
+        [created.rows[0].id]
+      );
+      await client.query('COMMIT');
+      console.log(`👤 SSO auto-provisioned user ${created.rows[0].id} (no data sources until granted)`);
+      return created.rows[0];
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      // A concurrent sign-in created the same account first.
+      if (err.code === '23505') {
+        const existing = await findMicrosoftUser(dbPool, me.id, [email]);
+        if (existing) return existing;
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
 
   router.get('/microsoft', (_req, res) => {
     if (!isConfigured()) {
@@ -90,37 +133,30 @@ module.exports = function microsoftAuthRoutes(dbPool) {
       }
 
       // Who signed in?
-      const meRes = await fetch(`${GRAPH}/me?$select=id,displayName,mail,userPrincipalName`, {
-        headers: { Authorization: `Bearer ${tokens.access_token}` },
-      });
-      const me = await meRes.json();
-      if (!meRes.ok) return fail('sso_failed');
-      const email = (me.mail || me.userPrincipalName || '').toLowerCase();
-      if (!email) return fail('sso_failed');
+      const me = await fetchMe(tokens.access_token);
+      if (!me?.id) return fail('sso_failed');
+      const addresses = graphAddresses(me);
+      if (!addresses.length) return fail('sso_failed');
 
       // Find or provision the local user
-      const existing = await dbPool.query('SELECT * FROM users WHERE LOWER(email) = $1', [email]);
-      let user = existing.rows[0];
-      if (user) {
-        if (!user.is_active) return fail('account_disabled');
-        await dbPool.query(
-          `UPDATE users SET ms_object_id = $1, auth_provider = 'microsoft', name = COALESCE(name, $2) WHERE id = $3`,
-          [me.id, me.displayName || null, user.id]
-        );
-      } else {
-        if (!email.endsWith(`@${IPS_DOMAIN}`)) {
-          // Non-IPS accounts must be pre-created by an admin (they become admins)
-          return fail('not_authorized');
-        }
-        const randomHash = await bcrypt.hash(crypto.randomBytes(24).toString('hex'), 12);
-        const created = await dbPool.query(
-          `INSERT INTO users (email, name, password_hash, role, is_active, must_change_password, ms_object_id, auth_provider)
-           VALUES ($1, $2, $3, 'user', true, false, $4, 'microsoft') RETURNING *`,
-          [email, me.displayName || null, randomHash, me.id]
-        );
-        user = created.rows[0];
-        console.log(`👤 SSO auto-provisioned user: ${email}`);
+      let user = await findMicrosoftUser(dbPool, me.id, addresses);
+      if (!user) {
+        const domains = allowedDomains();
+        if (!addresses.some((a) => isAllowedDomain(a, domains))) return fail('not_authorized');
+        user = await provisionUser(me, addresses[0]);
       }
+      if (!user.is_active) return fail('account_disabled');
+      if (user.ms_object_id && user.ms_object_id !== me.id) {
+        console.warn(`SSO: user ${user.id} re-linked to a different Entra object id`);
+      }
+      const updated = await dbPool.query(
+        `UPDATE users SET ms_object_id = $1, auth_provider = 'microsoft', name = COALESCE(name, $2),
+                must_change_password = false
+         WHERE id = $3 RETURNING *`,
+        [me.id, me.displayName || null, user.id]
+      );
+      user = updated.rows[0];
+      await recordLogin(dbPool, user.id, 'microsoft', req);
 
       const session = jwt.sign(
         { sub: user.id, role: user.role, tv: user.token_version || 0 },

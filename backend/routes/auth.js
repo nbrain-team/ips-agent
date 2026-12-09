@@ -6,6 +6,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const rateLimit = require('express-rate-limit');
 const requireAuthFactory = require('../middleware/requireAuth');
+const { recordLogin } = require('../agentic/services/userAuth');
 
 const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, standardHeaders: true });
 
@@ -34,6 +35,7 @@ module.exports = function authRoutes(dbPool) {
       { expiresIn: '7d' }
     );
     res.cookie('session', token, COOKIE_OPTS);
+    await recordLogin(dbPool, user.id, 'password', req);
     res.json({
       user: {
         id: user.id, email: user.email, name: user.name, role: user.role,

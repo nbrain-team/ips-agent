@@ -15,6 +15,8 @@ interface User {
   role: string;
   is_active: boolean;
   created_at: string;
+  last_login_at: string | null;
+  last_login_method: string | null;
   data_sources: string[] | null;
 }
 
@@ -191,6 +193,11 @@ export default function AdminUsersPage() {
                       {u.is_active ? "active" : "disabled"}
                     </Badge>
                     <AccessBadge user={u} total={sources.length} />
+                    <span className="text-xs text-ips-charcoal-600" title={u.last_login_at || undefined}>
+                      {u.last_login_at
+                        ? `Last login ${new Date(u.last_login_at).toLocaleDateString()}${u.last_login_method === "microsoft" ? " · Microsoft" : ""}`
+                        : "No login recorded"}
+                    </span>
                     <span className="ml-auto flex gap-1.5">
                       {isAdmin && u.role !== "admin" && (
                         <Button

@@ -9,6 +9,7 @@ const crypto = require('crypto');
 const requireAdminFactory = require('../middleware/requireAdmin');
 const requireUserManagerFactory = require('../middleware/requireUserManager');
 const dataAccess = require('../agentic/services/dataAccess');
+const { isAllowedDomain } = require('../agentic/services/userAuth');
 
 const ROLES = ['user', 'user_manager', 'admin'];
 
@@ -48,6 +49,7 @@ module.exports = function adminUsersRoutes(dbPool, billingDbPool = null) {
   router.get('/', requireUserManager, async (_req, res) => {
     const result = await dbPool.query(
       `SELECT u.id, u.email, u.name, u.role, u.is_active, u.must_change_password, u.created_at,
+              u.last_login_at, u.last_login_method,
               a.sources AS data_sources, a.updated_at AS data_sources_updated_at
        FROM users u
        LEFT JOIN user_data_access a ON a.user_id = u.id
@@ -59,10 +61,9 @@ module.exports = function adminUsersRoutes(dbPool, billingDbPool = null) {
   router.post('/', requireUserManager, async (req, res) => {
     const { email, name, role, password } = req.body || {};
     if (!email) return res.status(400).json({ error: 'email required' });
-    // IPS rule: manually created users with NON-ipsaecorp.com addresses default
-    // to admin (they can see all mailboxes). IPS-domain users default to 'user'.
-    const domain = (process.env.SSO_ALLOWED_DOMAIN || 'ipsaecorp.com').toLowerCase();
-    const defaultRole = email.toLowerCase().endsWith(`@${domain}`) ? 'user' : 'admin';
+    // IPS rule: manually created users outside the SSO_ALLOWED_DOMAIN domains
+    // default to admin (they can see all mailboxes). IPS-domain users default to 'user'.
+    const defaultRole = isAllowedDomain(email) ? 'user' : 'admin';
     const finalRole = ROLES.includes(role) ? role : defaultRole;
     if (finalRole === 'admin' && req.user.role !== 'admin') {
       return res.status(403).json({ error: 'Only admins can create admins' });

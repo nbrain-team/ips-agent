@@ -1,6 +1,5 @@
 "use client";
 import { useEffect, useState } from "react";
-import Header from "@/components/layout/Header";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Database, BookOpen, Brain, Landmark, Mail, Mic, Clock, Video } from "lucide-react";
@@ -121,8 +120,7 @@ export default function DataPage() {
   const s = inv?.summary;
 
   return (
-    <div className="min-h-screen flex flex-col">
-      <Header />
+    <div className="flex flex-col">
       <main className="flex-1 max-w-6xl w-full mx-auto p-6 space-y-6">
         <div>
           <h1 className="text-2xl font-semibold text-ips-charcoal">What the agent knows</h1>

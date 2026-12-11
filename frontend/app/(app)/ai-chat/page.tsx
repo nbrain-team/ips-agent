@@ -1,7 +1,6 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
 import { X } from "lucide-react";
-import Header from "@/components/layout/Header";
 import ChatHistory from "@/components/ai-chat/ChatHistory";
 import ChatInterface from "@/components/ai-chat/ChatInterface";
 import ArtifactPanel from "@/components/ai-chat/ArtifactPanel";
@@ -62,8 +61,7 @@ export default function AiChatPage() {
   };
 
   return (
-    <div className="flex flex-col h-screen">
-      <Header />
+    <div className="flex flex-col h-full min-h-0">
       <div className="flex flex-1 min-h-0">
         <aside className="w-64 shrink-0 hidden md:block">
           <ChatHistory

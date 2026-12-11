@@ -3,7 +3,7 @@
  *
  * Flow: GET /api/auth/microsoft → 302 to login.microsoftonline.com →
  * GET /api/auth/microsoft/callback (proxied through the frontend domain so
- * the session cookie lands on the web origin) → session cookie → /ai-chat.
+ * the session cookie lands on the web origin) → session cookie → /dashboards.
  *
  * Provisioning rules:
  *  - Accounts are matched by Entra object id, then by any tenant-verified
@@ -164,7 +164,7 @@ module.exports = function microsoftAuthRoutes(dbPool) {
         { expiresIn: '7d' }
       );
       res.cookie('session', session, COOKIE_OPTS);
-      res.redirect(`${frontendUrl()}/ai-chat`);
+      res.redirect(`${frontendUrl()}/dashboards`);
     } catch (err) {
       console.error('MS SSO callback error:', err.message);
       fail('sso_failed');

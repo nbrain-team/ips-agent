@@ -171,6 +171,7 @@ async function start() {
   app.use('/api/admin/users', require('./routes/admin-users')(dbPool, billingDbPool));
   app.use('/api/agent-chat', require('./agentic/routes/index')(dbPool, () => orchestrator));
   app.use('/api/data-inventory', require('./routes/data-inventory')(dbPool, billingDbPool));
+  app.use('/api/dashboards', require('./routes/dashboards')(dbPool, billingDbPool));
   app.use('/api/exports', require('./routes/exports')(dbPool));
   app.use('/api/output-templates', require('./routes/output-templates')(dbPool));
   app.use('/api/channels', require('./routes/channels/api')(dbPool, () => orchestrator));

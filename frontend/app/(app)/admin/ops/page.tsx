@@ -1,6 +1,5 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
-import Header from "@/components/layout/Header";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -113,8 +112,7 @@ export default function AdminOpsPage() {
   const maxDailyTokens = Math.max(1, ...(usage?.daily.map((d) => d.tokens) || [1]));
 
   return (
-    <div className="min-h-screen bg-ips-surface">
-      <Header />
+    <div className="bg-ips-surface">
       <main className="max-w-6xl mx-auto px-4 py-8 space-y-6">
         <div className="flex items-center justify-between flex-wrap gap-3">
           <div>

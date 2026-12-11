@@ -39,7 +39,7 @@ function LoginForm() {
       if (data.user?.must_change_password) {
         router.push("/account?change_password=1");
       } else {
-        router.push(params.get("next") || "/ai-chat");
+        router.push(params.get("next") || "/dashboards");
       }
     } catch (err: any) {
       setError(err.message);

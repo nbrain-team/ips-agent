@@ -1,7 +1,6 @@
 "use client";
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import Header from "@/components/layout/Header";
 import {
   Receipt,
   Truck,
@@ -356,9 +355,8 @@ export default function TipsPage() {
   }
 
   return (
-    <div className="flex flex-col h-screen">
-      <Header />
-      <main className="flex-1 overflow-y-auto bg-ips-surface">
+    <div className="flex flex-col">
+      <main className="flex-1 bg-ips-surface">
         <div className="max-w-5xl mx-auto px-4 py-8">
           <div className="mb-8">
             <h1 className="text-2xl font-semibold text-ips-charcoal flex items-center gap-2">

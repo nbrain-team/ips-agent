@@ -135,7 +135,7 @@ module.exports = function webhooksRoutes(dbPool) {
         summary: p.summary || '',
         transcript_text: text,
       });
-      return res.json({ status: 'ingested', ...result });
+      return res.json({ status: result.skipped ? 'skipped' : 'ingested', ...result });
     } catch (err) {
       console.error('Otter ingest failed:', err.message);
       recordFailure(dbPool, {

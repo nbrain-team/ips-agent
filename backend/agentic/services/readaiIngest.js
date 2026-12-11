@@ -13,6 +13,14 @@ const { resolveFailures } = require('./ingestFailures');
 
 const CHUNK_CHARS = 2200;
 
+// The shared Ingram Otter account records every Ingram business; meetings for
+// the others must never reach IPS users. Migration 054 removed past ones.
+const OTHER_BUSINESS_TITLES = [/studio\s*golf/i, /^SG\b/];
+
+function otherBusiness(title) {
+  return OTHER_BUSINESS_TITLES.some((re) => re.test(String(title || '').trim()));
+}
+
 function textOf(list) {
   return (list || [])
     .map((item) => (typeof item === 'string' ? item : item?.text || ''))
@@ -94,6 +102,10 @@ function chunkTranscript(meeting) {
  */
 async function ingestMeeting(dbPool, payload) {
   const meeting = parsePayload(payload);
+  if (otherBusiness(meeting.title)) {
+    console.log(`🎙️ ${meeting.source} skipped (not IPS): "${meeting.title}"`);
+    return { sessionId: meeting.sessionId, title: meeting.title, chunks: 0, skipped: 'not an IPS meeting' };
+  }
 
   const chunks = [];
   for (const chunk of chunkTranscript(meeting)) {

@@ -13,12 +13,26 @@ const { resolveFailures } = require('./ingestFailures');
 
 const CHUNK_CHARS = 2200;
 
-// The shared Ingram Otter account records every Ingram business; meetings for
-// the others must never reach IPS users. Migration 054 removed past ones.
-const OTHER_BUSINESS_TITLES = [/studio\s*golf/i, /^SG\b/];
+// The shared Ingram Otter account records every Ingram business (and personal
+// calls); only IPS meetings may reach IPS users. Titles naming another business
+// are refused from any source, and Otter meetings must also look like IPS
+// business. Migrations 054 and 055 apply the same rules to past meetings —
+// keep the patterns in step with them.
+const OTHER_BUSINESS_TITLES = [
+  /studio\s*golf/i, /^SG\b/, /tea\s*2\s*go/i, /get\s*your\s*hustle/i, /\bGYH\b/, /mia.?s place/i, /limitless/i,
+  /anjuella/i, /coinroll/i, /pet insurance/i, /wishbone/i, /founders group/i, /subrogation/i, /\bNHF\b/, /\bPSD\b/,
+];
+const IPS_OTTER_TITLES = [
+  /\bIPS\b/i, /exxon/i, /\bxto\b/i, /petra/i, /\bL6\b/i, /executive alignment/i, /huddle/i, /financial review/i,
+  /business and development/i, /billing platform/i, /train the brain/i, /customer relationship/i, /storage process/i,
+  /sharepoint/i, /field app requirements/i, /rachel.?s meeting notes/i, /ingram businesses/i,
+  /rachel (&|and) philip/i, /philip (&|and) rachel/i, /brittney (&|and) rachel/i, /phil and danny/i,
+];
 
-function otherBusiness(title) {
-  return OTHER_BUSINESS_TITLES.some((re) => re.test(String(title || '').trim()));
+function otherBusiness(title, source) {
+  const t = String(title || '').trim();
+  if (OTHER_BUSINESS_TITLES.some((re) => re.test(t))) return true;
+  return source === 'otter.ai' && !IPS_OTTER_TITLES.some((re) => re.test(t));
 }
 
 function textOf(list) {
@@ -102,7 +116,7 @@ function chunkTranscript(meeting) {
  */
 async function ingestMeeting(dbPool, payload) {
   const meeting = parsePayload(payload);
-  if (otherBusiness(meeting.title)) {
+  if (otherBusiness(meeting.title, meeting.source)) {
     console.log(`🎙️ ${meeting.source} skipped (not IPS): "${meeting.title}"`);
     return { sessionId: meeting.sessionId, title: meeting.title, chunks: 0, skipped: 'not an IPS meeting' };
   }

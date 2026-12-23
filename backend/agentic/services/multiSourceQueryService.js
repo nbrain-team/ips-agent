@@ -24,7 +24,7 @@ const FORBIDDEN_SQL =
   /\b(DROP|DELETE|UPDATE|INSERT|ALTER|CREATE|TRUNCATE|GRANT|REVOKE|COPY|VACUUM|COMMENT|EXECUTE|DO|CALL|MERGE|LOCK|LISTEN|NOTIFY|REFRESH|REINDEX|CLUSTER|CHECKPOINT|SECURITY|PREPARE|DEALLOCATE|DECLARE|RESET|SHOW)\b/i;
 // Dangerous server-side functions that work even inside a SELECT
 const FORBIDDEN_FUNCTIONS =
-  /\b(pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|pg_logdir_ls|lo_import|lo_export|dblink|dblink_exec|pg_sleep|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|copy_from|current_setting\s*\(\s*'[^']*password)/i;
+  /\b((?:query|table|schema|database|cursor)_to_xml\w*|ts_stat|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|pg_logdir_ls|lo_import|lo_export|dblink|dblink_exec|pg_sleep|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|copy_from|current_setting\s*\(\s*'[^']*password)/i;
 const { isAggregateSQL } = require('../utils/tabular');
 
 const MAX_ROWS = parseInt(process.env.SMART_DB_MAX_ROWS || '250', 10);

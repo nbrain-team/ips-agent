@@ -10,6 +10,7 @@ const requireAdminFactory = require('../middleware/requireAdmin');
 const requireUserManagerFactory = require('../middleware/requireUserManager');
 const dataAccess = require('../agentic/services/dataAccess');
 const { isAllowedDomain } = require('../agentic/services/userAuth');
+const privateMail = require('../agentic/config/privateMail');
 
 const ROLES = ['user', 'user_manager', 'admin'];
 
@@ -67,6 +68,10 @@ module.exports = function adminUsersRoutes(dbPool, billingDbPool = null) {
     const finalRole = ROLES.includes(role) ? role : defaultRole;
     if (finalRole === 'admin' && req.user.role !== 'admin') {
       return res.status(403).json({ error: 'Only admins can create admins' });
+    }
+    // An account under a private person's address would open their mailbox.
+    if (privateMail.personFor(email) && !privateMail.samePerson(email, req.user.email)) {
+      return res.status(403).json({ error: `Only ${privateMail.personFor(email).name} can add an account with this address` });
     }
     let sources = null;
     if (req.body?.data_sources !== undefined) {
@@ -140,6 +145,18 @@ module.exports = function adminUsersRoutes(dbPool, billingDbPool = null) {
   });
 
   router.post('/:id/reset-password', requireUserManager, async (req, res) => {
+    const target = await dbPool.query('SELECT id, email, role FROM users WHERE id = $1', [req.params.id]);
+    if (!target.rowCount) return res.status(404).json({ error: 'User not found' });
+    const { email, role } = target.rows[0];
+    if (role === 'admin' && req.user.role !== 'admin') {
+      return res.status(403).json({ error: "Only an administrator can reset an administrator's password" });
+    }
+    // The new password is shown to whoever resets it, so it would open the mailbox.
+    if (privateMail.personFor(email) && !privateMail.samePerson(email, req.user.email)) {
+      return res.status(403).json({
+        error: `${privateMail.personFor(email).name}'s email is private, so nobody else can reset this password. They can sign in with Microsoft, or ask nBrain.`,
+      });
+    }
     const newPassword = req.body?.password || crypto.randomBytes(9).toString('base64url');
     const hash = await bcrypt.hash(newPassword, 12);
     await dbPool.query(

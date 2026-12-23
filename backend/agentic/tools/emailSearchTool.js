@@ -2,7 +2,8 @@
  * search_user_emails — search synced Microsoft 365 email with hard
  * permission scoping enforced in SQL:
  *   - regular users: ONLY their own mailbox (session email = mailbox_email)
- *   - admins: any/all mailboxes
+ *   - admins: any/all mailboxes, except the people in config/privateMail.js,
+ *     whose mail only they can search
  * The ms_emails table is excluded from the generic NL-to-SQL layer, so this
  * tool is the ONLY way the agent can touch email.
  *
@@ -26,6 +27,8 @@
  * model-facing payload therefore always states which mailboxes were searched,
  * how much mail they hold, and how names in `mailbox` were resolved.
  */
+
+const privateMail = require('../config/privateMail');
 
 const SAMPLE_SIZE = 3000;
 const MIN_SAMPLE_FOR_COMMON = 200;
@@ -134,7 +137,7 @@ const personKey = (mb) => (mb.display_name || mb.email).trim().toLowerCase();
  * near-miss addresses ("e.moreno@ipseacorp.com"). One person can own several
  * addresses (.com and .org), and all of them are searched.
  */
-async function resolveMailboxes(db, raw, ownEmail) {
+async function resolveMailboxes(db, raw, own) {
   const tokens = (Array.isArray(raw) ? raw : String(raw).split(/[,;\n]|\s+and\s+|\s*&\s*/i))
     .map((t) => String(t).trim().toLowerCase())
     .filter(Boolean);
@@ -162,7 +165,7 @@ async function resolveMailboxes(db, raw, ownEmail) {
 
   for (const token of tokens) {
     if (SELF_WORDS.has(token)) {
-      if (ownEmail) addresses.add(ownEmail);
+      own.forEach((e) => addresses.add(e));
       continue;
     }
 
@@ -209,7 +212,39 @@ async function resolveMailboxes(db, raw, ownEmail) {
 // SQL scope
 // ---------------------------------------------------------------------------
 
-function buildScope({ mailboxes, sinceDays, from }) {
+/**
+ * SQL that hides private people's mail from `viewer` (config/privateMail.js):
+ * their mailboxes, and messages in anyone else's mailbox that they sent or were
+ * sent. The viewer's own mailbox is exempt.
+ */
+function privacyFilter(viewer, args) {
+  const hidden = privateMail.hiddenFrom(viewer).flatMap((p) => p.addresses);
+  if (!hidden.length) return null;
+  args.push(hidden);
+  const priv = `$${args.length}::text[]`;
+  args.push(privateMail.ownAddresses(viewer));
+  const own = `$${args.length}::text[]`;
+  return `(LOWER(e.mailbox_email) = ANY(${own}) OR NOT (
+    LOWER(e.mailbox_email) = ANY(${priv})
+    OR LOWER(COALESCE(e.from_address, '')) = ANY(${priv})
+    OR EXISTS (SELECT 1 FROM unnest(e.to_addresses || e.cc_addresses) AS addr WHERE LOWER(addr) = ANY(${priv}))))`;
+}
+
+/**
+ * The same rule for replies and forwards that quote a private person. Reads the
+ * whole body, so it runs on the short list of results: on every match, a common
+ * word over a year took 30 seconds.
+ */
+function quotesPrivate(viewer, args) {
+  const hidden = privateMail.hiddenFrom(viewer);
+  if (!hidden.length) return 'false';
+  args.push(privateMail.ownAddresses(viewer));
+  const own = `$${args.length}::text[]`;
+  args.push(privateMail.quotedPattern(hidden));
+  return `(LOWER(e.mailbox_email) <> ALL(${own}) AND COALESCE(e.body_text, '') ~* $${args.length})`;
+}
+
+function buildScope({ mailboxes, sinceDays, from, viewer }) {
   const args = [];
   const where = [];
   if (mailboxes) {
@@ -222,6 +257,8 @@ function buildScope({ mailboxes, sinceDays, from }) {
     args.push(`%${from.toLowerCase()}%`);
     where.push(`(LOWER(e.from_address) LIKE $${args.length} OR LOWER(e.from_name) LIKE $${args.length})`);
   }
+  const privacy = privacyFilter(viewer, args);
+  if (privacy) where.push(privacy);
   return { where: where.join(' AND '), args };
 }
 
@@ -301,6 +338,7 @@ MAILBOX: an address, a person's name ("Elgin", "Ryan Gray"), or several separate
 PERMISSIONS (enforced automatically — do not try to work around them):
 - Regular users can ONLY see their own mailbox.
 - Admins can search all mailboxes, or specific people via "mailbox".
+- Rachel Guzman's and Philip Ingram's email is private. Only they can search their own, and nobody else's search returns a message they sent or received, admins included. If asked for it, say it is private.
 - A permission problem always comes back as an error. A successful result with no emails is never an access problem: read "searched" in the result, which says how much mail was searched.`,
   category: 'email',
   requiresApproval: false,
@@ -340,6 +378,8 @@ PERMISSIONS (enforced automatically — do not try to work around them):
       const isAdmin = context.userRole === 'admin';
       const ownEmail = (context.userEmail || '').toLowerCase();
 
+      const own = privateMail.ownAddresses(ownEmail);
+
       if (!isAdmin && !ownEmail) {
         return { success: false, error: 'No mailbox is associated with this account.', confidence: 0 };
       }
@@ -349,9 +389,9 @@ PERMISSIONS (enforced automatically — do not try to work around them):
       let mailboxNotes = [];
       const mailboxParam = Array.isArray(params.mailbox) ? params.mailbox.join(',') : String(params.mailbox || '').trim();
       if (mailboxParam) {
-        const resolved = await resolveMailboxes(db, mailboxParam, ownEmail);
+        const resolved = await resolveMailboxes(db, mailboxParam, own);
         mailboxNotes = resolved.notes;
-        if (!isAdmin && resolved.addresses.some((a) => a !== ownEmail)) {
+        if (!isAdmin && resolved.addresses.some((a) => !own.includes(a))) {
           return {
             success: false,
             error: 'Permission denied: only admins can search other people\'s mailboxes.',
@@ -365,26 +405,37 @@ PERMISSIONS (enforced automatically — do not try to work around them):
             confidence: 0,
           };
         }
-        mailboxes = resolved.addresses;
+        const closed = resolved.addresses.filter((a) => !own.includes(a) && privateMail.personFor(a));
+        mailboxes = resolved.addresses.filter((a) => !closed.includes(a));
+        if (closed.length) {
+          const names = [...new Set(closed.map((a) => privateMail.personFor(a).name))].join(' and ');
+          const note = `${names}'s email is private: only they can search it, whatever the asker's role.`;
+          if (!mailboxes.length) {
+            return { success: false, error: `Permission denied: ${note}`, confidence: 0 };
+          }
+          mailboxNotes = [...mailboxNotes, note];
+        }
       } else if (!isAdmin) {
-        mailboxes = [ownEmail];
+        mailboxes = own;
       }
 
       const sinceDays = Math.min(Math.max(1, parseInt(params.since_days, 10) || 30), 365);
       const limit = Math.min(Math.max(1, parseInt(params.limit, 10) || 15), MAX_LIMIT);
       const offset = Math.max(0, parseInt(params.offset, 10) || 0);
-      const scope = buildScope({ mailboxes, sinceDays, from: params.from_address });
-      const scopeLabel = mailboxes ? mailboxes.join(', ') : 'all mailboxes';
+      const scope = buildScope({ mailboxes, sinceDays, from: params.from_address, viewer: ownEmail });
+      const scopeLabel = mailboxes ? mailboxes.join(', ') : 'all mailboxes except private ones';
 
       const terms = await compileTerms(db, splitQuery(params.query));
       let ordered;
       let matching = null;
 
       if (!terms.length) {
+        const args = [...scope.args];
+        const quotes = quotesPrivate(ownEmail, args);
         const { rows } = await db.query(
-          `SELECT e.ms_message_id FROM ms_emails e WHERE ${scope.where}
+          `SELECT e.ms_message_id FROM ms_emails e WHERE ${scope.where} AND NOT ${quotes}
            ORDER BY e.received_at DESC LIMIT ${offset + limit + 1}`,
-          scope.args
+          args
         );
         ordered = rows.map((r) => ({ id: r.ms_message_id, hits: [] }));
       } else {
@@ -421,6 +472,8 @@ PERMISSIONS (enforced automatically — do not try to work around them):
         const ids = [...candidates.keys()];
         const scored = new Map();
         if (ids.length) {
+          const args = [ids, terms.map((t) => t.q), terms.map((t) => (t.identifier ? t.text : '')), orQuery(terms)];
+          const quotes = quotesPrivate(ownEmail, args);
           const { rows } = await db.query(
             `SELECT e.ms_message_id, e.received_at, e.mailbox_email, e.subject, e.from_address,
                     ARRAY(SELECT t.i::int FROM unnest($2::tsquery[], $3::text[]) WITH ORDINALITY AS t(q, raw, i)
@@ -428,8 +481,8 @@ PERMISSIONS (enforced automatically — do not try to work around them):
                     ARRAY(SELECT t.i::int FROM unnest($2::tsquery[]) WITH ORDINALITY AS t(q, i)
                            WHERE to_tsvector('english', COALESCE(e.subject, '')) @@ t.q) AS subject_hits,
                     ts_rank_cd(e.fts, $4::tsquery) AS rank
-               FROM ms_emails e WHERE e.ms_message_id = ANY($1::text[])`,
-            [ids, terms.map((t) => t.q), terms.map((t) => (t.identifier ? t.text : '')), orQuery(terms)]
+               FROM ms_emails e WHERE e.ms_message_id = ANY($1::text[]) AND NOT ${quotes}`,
+            args
           );
           rows.forEach((r) =>
             scored.set(r.ms_message_id, {
@@ -552,9 +605,12 @@ PERMISSIONS (enforced automatically — do not try to work around them):
       } catch (_e) { /* best-effort */ }
 
       const searched = {
-        access: isAdmin ? 'admin — every synced mailbox is visible' : `own mailbox only (${ownEmail})`,
+        access: isAdmin ? `admin — every synced mailbox except private mail (${privateMail.hiddenFrom(ownEmail).map((p) => p.name).join(', ')})` : `own mailbox only (${own.join(', ')})`,
         mailboxes: scopeLabel,
         window: `last ${sinceDays} days`,
+        ...(isAdmin && privateMail.hiddenFrom(ownEmail).length
+          ? { left_out: `Private: anything sent by, sent to or quoting ${privateMail.hiddenFrom(ownEmail).map((p) => p.name).join(' or ')}. If the question is about that mail, say it is private.` }
+          : {}),
         ...(params.from_address ? { from: params.from_address } : {}),
       };
       if (matching) {

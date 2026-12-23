@@ -11,6 +11,7 @@ const { extractTextIsolated, isImage } = require('../services/documentProcessor'
 const { getRecentTraces } = require('../services/agentTrace');
 const { getDashboard } = require('../services/confidenceScoring');
 const clientConfig = require('../config/client-config');
+const privateMail = require('../config/privateMail');
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -443,7 +444,7 @@ Organize with clear headings. Be thorough — this will onboard my new AI assist
   });
 
   // Pending feedback queue (admin) — powers the approval workflow
-  router.get('/feedback/pending', requireAdmin, async (_req, res) => {
+  router.get('/feedback/pending', requireAdmin, async (req, res) => {
     const result = await dbPool.query(
       `SELECT f.id, f.rating, f.categories, f.feedback_text, f.training_instruction,
               f.approval_status, f.created_at, u.email AS user_email,
@@ -455,7 +456,12 @@ Organize with clear headings. Be thorough — this will onboard my new AI assist
          AND COALESCE(NULLIF(f.training_instruction, ''), f.feedback_text) IS NOT NULL
        ORDER BY f.created_at DESC LIMIT 100`
     );
-    res.json(result.rows.map((r) => ({ ...r, message_content: String(r.message_content || '').slice(0, 500) })));
+    // An answer given to a private person can quote their email.
+    const hidden = (r) => privateMail.personFor(r.user_email) && !privateMail.samePerson(r.user_email, req.user.email);
+    res.json(result.rows.map((r) => ({
+      ...r,
+      message_content: hidden(r) ? '(private)' : String(r.message_content || '').slice(0, 500),
+    })));
   });
 
   // ==========================================================================

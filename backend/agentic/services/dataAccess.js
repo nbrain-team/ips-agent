@@ -63,6 +63,13 @@ const TOOL_SOURCES = {
   vector_search: ['knowledge_base', 'transcripts'],
 };
 
+// Mail and other people's chats: closed to every generated statement, admins
+// and the Ingram Brain included. search_user_emails applies the mailbox rules.
+const NEVER_IN_SQL = new Set([
+  'ms_emails', 'ms_email_attachments', 'agent_chat_messages', 'agent_chat_sessions',
+  'agent_traces', 'agent_memories', 'agent_artifacts', 'agent_feedback',
+]);
+
 const BILLING_TABLE_SOURCES = {
   gps_snapshots: 'motive',
   motive_driving_periods: 'motive',
@@ -190,12 +197,17 @@ function relationsInPlan(plan) {
  * the caller's client so it shares the READ ONLY transaction.
  */
 async function assertStatementAllowed(client, body, sourceTag, allowed) {
-  if (!allowed) return;
   const res = await client.query(`EXPLAIN (VERBOSE, FORMAT JSON) ${body}`);
   const plan = res.rows[0]?.['QUERY PLAN']?.[0]?.Plan;
   const blocked = new Set();
   for (const rel of relationsInPlan(plan)) {
     const { schema, table } = splitName(rel);
+    if (sourceTag !== 'billing' && schema === 'public' && NEVER_IN_SQL.has(table)) {
+      const err = new Error('Access denied: mail and private chats cannot be read with a database query. Use search_user_emails for email.');
+      err.accessDenied = true;
+      throw err;
+    }
+    if (!allowed) continue;
     for (const key of tableSources(sourceTag, schema, table)) {
       if (!allowed.has(key)) blocked.add(key);
     }

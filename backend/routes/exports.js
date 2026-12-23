@@ -7,6 +7,7 @@
 const express = require('express');
 const requireAuthFactory = require('../middleware/requireAuth');
 const exportLinks = require('../agentic/services/exportLinks');
+const privateMail = require('../agentic/config/privateMail');
 
 const EXT = { html: 'html', svg: 'svg', mermaid: 'mmd', chart: 'json', markdown: 'md', pdf: 'pdf', xlsx: 'xlsx' };
 const BINARY_TYPES = {
@@ -35,9 +36,10 @@ module.exports = function exportsRoutes(dbPool) {
     // its chat session, an admin, or anyone if the session is explicitly shared.
     // Artifacts with no session (session_id NULL) are admin-only.
     const result = await dbPool.query(
-      `SELECT a.*, s.user_id AS session_user_id, s.visibility AS session_visibility
+      `SELECT a.*, s.user_id AS session_user_id, s.visibility AS session_visibility, u.email AS session_user_email
        FROM agent_artifacts a
        LEFT JOIN agent_chat_sessions s ON s.id = a.session_id
+       LEFT JOIN users u ON u.id = s.user_id
        WHERE a.id = $1`,
       [req.params.id]
     );
@@ -45,7 +47,8 @@ module.exports = function exportsRoutes(dbPool) {
     if (!artifact) return res.status(404).json({ error: 'Artifact not found' });
 
     const isOwner = artifact.session_user_id != null && artifact.session_user_id === req.user.id;
-    const isAdmin = req.user.role === 'admin';
+    // A file from a private person's chat can quote their email.
+    const isAdmin = req.user.role === 'admin' && !privateMail.personFor(artifact.session_user_email);
     const isShared = artifact.session_visibility === 'shared';
     if (!isOwner && !isAdmin && !isShared) {
       return res.status(404).json({ error: 'Artifact not found' });
